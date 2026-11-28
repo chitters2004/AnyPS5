@@ -1266,7 +1266,11 @@ void ColdFlushFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* first, 
     for (;; ++failAfter) {
         Require(failAfter < 4096u, what + ": the allocation sweep did not end");
         bool failed = false;
+        std::fprintf(stderr, "[diag19] cold flush failing from allocation %zu\n", failAfter);
+        std::fflush(stderr);
         const auto counted = AllocationsUpTo(failAfter, flush, failed);
+        std::fprintf(stderr, "[diag19] cold flush step %zu counted %zu failed %d\n", failAfter, counted, failed ? 1 : 0);
+        std::fflush(stderr);
         device.WaitIdle();
         if (counted < failAfter) break;
         aborted += failed;

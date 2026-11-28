@@ -1,4 +1,10 @@
 #include <stdexcept>
+#if defined(__linux__)
+#include <cstdio>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <unistd.h>
+#endif
 #include "prx/libSceAgcDriver/Execution/include/AsyncLog.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -5144,6 +5150,31 @@ VkResult WaitTimeline(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphore
     for (int waited = 5; result == VK_TIMEOUT; waited += 5) {
         // As for the fence wait in finish(): a hung batch is reported every 5 s.
         std::fprintf(stderr, "[gpu] recorded batch %llu still running on the GPU after %d s (timeline wait)\n", static_cast<unsigned long long>(serial), waited);
+#if defined(__linux__)
+        if (waited == 5) {
+            std::fprintf(stderr, "[diag19] waiting for serial %llu on thread %ld\n", static_cast<unsigned long long>(serial), static_cast<long>(gettid()));
+            void* frames[64];
+            const int count = backtrace(frames, 64);
+            for (int i = 0; i < count; ++i) {
+                Dl_info info{};
+                if (dladdr(frames[i], &info) == 0 || info.dli_fname == nullptr) {
+                    std::fprintf(stderr, "[diag19] #%d %p\n", i, frames[i]);
+                    continue;
+                }
+                const auto offset = reinterpret_cast<std::uintptr_t>(frames[i]) - reinterpret_cast<std::uintptr_t>(info.dli_fbase) - 1;
+                char command[1024];
+                std::snprintf(command, sizeof(command), "addr2line -f -C -e '%s' 0x%llx | head -1", info.dli_fname, static_cast<unsigned long long>(offset));
+                char name[512] = "?";
+                if (FILE* pipe = popen(command, "r")) {
+                    if (std::fgets(name, sizeof(name), pipe) == nullptr) std::snprintf(name, sizeof(name), "?");
+                    pclose(pipe);
+                }
+                std::fprintf(stderr, "[diag19] #%d %s +0x%llx %s", i, info.dli_fname, static_cast<unsigned long long>(offset), name);
+            }
+            std::fflush(stderr);
+            std::abort();
+        }
+#endif
         result = waitSemaphores(device, &wait, 5'000'000'000ull);
     }
     return result;
