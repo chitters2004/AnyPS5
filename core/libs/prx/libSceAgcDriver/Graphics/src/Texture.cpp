@@ -3593,6 +3593,13 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     if (layers != nullptr && ((!blockUnits && trackedLayers != arrayLayers) || std::all_of(layers->begin(), layers->end(), [](bool selected) { return selected; }))) layers = nullptr;
     GuestMemory::MaterializeKnownZero(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     auto now = GuestMemory::CollectWrites(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+    struct Unstamp {
+        StorageTexture& texture;
+        const int unwinding = std::uncaught_exceptions();
+        ~Unstamp() {
+            if (std::uncaught_exceptions() > unwinding) texture.forgetUpload();
+        }
+    } unstamp{*this};
     const auto stampLayers = [&](bool selectedOnly) {
         const bool whole = !selectedOnly || layers == nullptr;
         if (guestBytes > GenerationBaselineBytes) generationBaseline.clear();
@@ -3893,6 +3900,16 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     countStorageUpload(2, uploadedBytes);
     ++version;
     if (profile) LookupOutcomes::Add(LookupOutcomes::UploadCpu, start);
+}
+
+void StorageTexture::forgetUpload() noexcept {
+    for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
+        if (std::as_const(layerPending)[unit]) continue;
+        layerGeneration[unit] = 0;
+        layerOriginal[unit] = false;
+    }
+    refreshGeneration();
+    provedEpoch.store(0, std::memory_order_relaxed);
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::unitRuns(const std::vector<bool>& units) const {
