@@ -124,13 +124,18 @@ void testValidation() {
     commands[0] = 0xc0017600;
     commands[1] = 0x10000;
     expectFailure([&] { sceAgcDriverSubmitDcb(&packet); });
+    std::fprintf(stderr, "[diag] validation misaligned\n"); std::fflush(stderr);
     packet.addr = reinterpret_cast<std::uint32_t*>(reinterpret_cast<std::uintptr_t>(commands.data()) + 1);
     expectFailure([&] { sceAgcDriverSubmitDcb(&packet); });
+    std::fprintf(stderr, "[diag] validation wrap\n"); std::fflush(stderr);
     packet.addr = reinterpret_cast<std::uint32_t*>(std::numeric_limits<std::uintptr_t>::max() - 3);
     expectFailure([&] { sceAgcDriverSubmitDcb(&packet); });
+    std::fprintf(stderr, "[diag] validation unmapped\n"); std::fflush(stderr);
     packet.addr = reinterpret_cast<std::uint32_t*>(0x1000);
     expectFailure([&] { sceAgcDriverSubmitDcb(&packet); });
+    std::fprintf(stderr, "[diag] validation wait idle\n"); std::fflush(stderr);
     AgcDriverWaitIdle_nid_postfix();
+    std::fprintf(stderr, "[diag] validation done\n"); std::fflush(stderr);
 }
 
 void testThreadDimensionGroups() {
@@ -160,14 +165,18 @@ void testChainedIndirectBuffers() {
     std::copy(self.begin(), self.end(), loop.begin());
     Packet loopPacket{loop.data(), static_cast<std::uint32_t>(loop.size()), 0, {}};
     const auto message = expectFailure([&] { sceAgcDriverSubmitDcb(&loopPacket); });
+    std::fprintf(stderr, "[diag] chained loop rejected\n"); std::fflush(stderr);
     check(message.find("copy limit") != std::string::npos, "a chained indirect buffer that links to itself was not stopped by the copy limit");
 
     std::vector<std::vector<std::uint32_t>> chain(2000);
     chain.back() = {0xffff1000u};
     for (std::size_t index = chain.size() - 1; index-- > 0;) chain[index] = link(chain[index + 1].data(), static_cast<std::uint32_t>(chain[index + 1].size()));
     Packet chainPacket{chain.front().data(), static_cast<std::uint32_t>(chain.front().size()), 0, {}};
+    std::fprintf(stderr, "[diag] chained 2000 submit\n"); std::fflush(stderr);
     check(sceAgcDriverSubmitDcb(&chainPacket) == 0, "a chain of 2000 indirect buffers was rejected as nesting");
+    std::fprintf(stderr, "[diag] chained wait idle\n"); std::fflush(stderr);
     AgcDriverWaitIdle_nid_postfix();
+    std::fprintf(stderr, "[diag] chained done\n"); std::fflush(stderr);
 }
 
 void testReadOnlyResummarize() {
@@ -1337,9 +1346,13 @@ int main(int argc, char** argv) {
         testRegisteredFastLaunchWorkgroupVertex();
         testEvents();
         testValidation();
+        std::fprintf(stderr, "[diag] main thread dimension groups\n"); std::fflush(stderr);
         testThreadDimensionGroups();
+        std::fprintf(stderr, "[diag] main self referencing\n"); std::fflush(stderr);
         testSelfReferencingIndirectBuffer();
+        std::fprintf(stderr, "[diag] main chained\n"); std::fflush(stderr);
         testChainedIndirectBuffers();
+        std::fprintf(stderr, "[diag] main clear state\n"); std::fflush(stderr);
         testClearState();
         testSubmissions();
         testEndOfPipeInterrupts();
