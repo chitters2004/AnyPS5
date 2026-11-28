@@ -2110,7 +2110,6 @@ public:
                 static_cast<void>(mirrorPlane.storage->Refresh());
             }
         }
-        unitGeneration.assign(unitGeneration.size(), generation);
         const auto mirror = mirrorPlane.storage;
         if (StoresUnits(*mirror)) {
             const auto rects = mirror->UnitRects(changed);
@@ -2119,6 +2118,7 @@ public:
             ClearStale();
             copyPlane(mirrorPlane, mirror, false, false, true);
         }
+        unitGeneration.assign(unitGeneration.size(), generation);
         written = ++depthWrites;
     }
 
@@ -2135,8 +2135,10 @@ public:
         GuestMemory::CollectWrites(resource.baseAddress, bytes);
         const auto generation = GuestMemory::TrackerGeneration();
         const bool changed = stencilGeneration != 0u && GuestMemory::WrittenSince(resource.baseAddress, bytes, stencilGeneration);
-        stencilGeneration = generation;
-        if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) return;
+        if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) {
+            stencilGeneration = generation;
+            return;
+        }
         StorageTexture::NoteRefreshWork();
         stencilStale = false;
         {
@@ -2149,6 +2151,7 @@ public:
             else static_cast<void>(stencilMirror.storage->Refresh());
         }
         copyPlane(stencilMirror, stencilMirror.storage, true, false, true);
+        stencilGeneration = generation;
         written = ++depthWrites;
     }
 
