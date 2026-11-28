@@ -1,6 +1,12 @@
 #include "AllocationCounter.hpp"
 #include <cstdint>
 #include <new>
+#if defined(__linux__)
+#include <cstdio>
+#include <cstdlib>
+#include <dlfcn.h>
+#include <execinfo.h>
+#endif
 
 #ifdef _WIN32
 #define APS5_WRAPPED_NEW(prefix) prefix##_Znwy
@@ -28,6 +34,31 @@ void rearm(AllocationHooks& state) noexcept {
 
 [[gnu::noinline]] void observe(AllocationHooks& state) {
     if (state.beforeFailure == 0) {
+#if defined(__linux__)
+        static thread_local int traced = 0;
+        if (std::getenv("APS5_DIAG_ALLOC_TRACE") != nullptr && traced < 6) {
+            ++traced;
+            state.armed = false;
+            std::fprintf(stderr, "[diag19alloc] injected failure %d\n", traced);
+            void* frames[40];
+            const int count = backtrace(frames, 40);
+            for (int i = 1; i < count; ++i) {
+                Dl_info info{};
+                if (dladdr(frames[i], &info) == 0 || info.dli_fname == nullptr) continue;
+                const auto offset = reinterpret_cast<std::uintptr_t>(frames[i]) - reinterpret_cast<std::uintptr_t>(info.dli_fbase) - 1;
+                char command[1024];
+                std::snprintf(command, sizeof(command), "addr2line -f -C -e '%s' 0x%llx | head -1 | cut -c1-200", info.dli_fname, static_cast<unsigned long long>(offset));
+                char name[512] = "?\n";
+                if (FILE* pipe = popen(command, "r")) {
+                    if (std::fgets(name, sizeof(name), pipe) == nullptr) std::snprintf(name, sizeof(name), "?\n");
+                    pclose(pipe);
+                }
+                std::fprintf(stderr, "[diag19alloc]   #%d %s", i, name);
+            }
+            std::fflush(stderr);
+            rearm(state);
+        }
+#endif
         if (!state.persistent) {
             state.beforeFailure = SIZE_MAX;
             rearm(state);

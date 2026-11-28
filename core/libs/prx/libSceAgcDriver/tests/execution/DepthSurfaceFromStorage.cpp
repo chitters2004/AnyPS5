@@ -1268,7 +1268,14 @@ void ColdFlushFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* first, 
         bool failed = false;
         std::fprintf(stderr, "[diag19] cold flush failing from allocation %zu\n", failAfter);
         std::fflush(stderr);
+#if defined(__linux__)
+        if (failAfter == 104u) setenv("APS5_DIAG_ALLOC_TRACE", "1", 1);
+#endif
         const auto counted = AllocationsUpTo(failAfter, flush, failed);
+#if defined(__linux__)
+        unsetenv("APS5_DIAG_ALLOC_TRACE");
+#endif
+        if (auto* recorder = AgcDriver::Graphics::Recorder::Active()) std::fprintf(stderr, "[diag19] after step %zu: a batch is open %d\n", failAfter, recorder->Recording() ? 1 : 0);
         std::fprintf(stderr, "[diag19] cold flush step %zu counted %zu failed %d\n", failAfter, counted, failed ? 1 : 0);
         std::fflush(stderr);
         device.WaitIdle();
