@@ -3313,6 +3313,10 @@ template <class Word> static void releaseGuestWord(std::uint64_t address, const 
 
 static void storeGuestBytes(std::uint64_t address, std::span<const std::byte> source) {
     const auto size = source.size();
+    if (size >= PageBytes) {
+        std::memcpy(reinterpret_cast<void*>(address), source.data(), size);
+        return;
+    }
     std::size_t at = std::min<std::size_t>(size, (sizeof(std::uint32_t) - address % sizeof(std::uint32_t)) % sizeof(std::uint32_t));
     std::memcpy(reinterpret_cast<void*>(address), source.data(), at);
     if (at + sizeof(std::uint32_t) <= size && (address + at) % sizeof(std::uint64_t) != 0) {
