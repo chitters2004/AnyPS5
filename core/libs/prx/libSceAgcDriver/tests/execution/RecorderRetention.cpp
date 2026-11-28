@@ -1,5 +1,6 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
@@ -328,6 +329,12 @@ std::atomic<WaitProbe*> probe{nullptr};
 PFN_vkDestroyImageView originalDestroyImageView = nullptr;
 VkImageView watchedView = VK_NULL_HANDLE;
 bool watchedViewDestroyed = false;
+PFN_vkDeviceWaitIdle originalDeviceWaitIdle = nullptr;
+std::atomic<bool> failWaits{false};
+std::atomic<bool> missingWait{false};
+std::atomic<unsigned> failedWaits{0};
+std::atomic<unsigned> failedIdles{0};
+std::atomic<unsigned> missingLookups{0};
 
 void SetBatchFences(bool fences) {
 #ifdef _WIN32
@@ -354,6 +361,10 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitSemaphores(VkDevice device, const VkSemaphore
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice device, std::uint32_t count, const VkFence* fences, VkBool32 waitAll, std::uint64_t timeout) {
+    if (failWaits.load()) {
+        failedWaits.fetch_add(1);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     NoteWait();
     return originalWaitForFences(device, count, fences, waitAll, timeout);
 }
@@ -363,7 +374,20 @@ VKAPI_ATTR void VKAPI_CALL DestroyImageView(VkDevice device, VkImageView view, c
     originalDestroyImageView(device, view, allocator);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL DeviceWaitIdle(VkDevice device) {
+    if (failWaits.load()) {
+        failedIdles.fetch_add(1);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    return originalDeviceWaitIdle(device);
+}
+
 PFN_vkVoidFunction VKAPI_CALL Resolve(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkWaitSemaphoresKHR") == 0 && missingWait.load()) {
+        missingLookups.fetch_add(1);
+        return nullptr;
+    }
+    if (std::strcmp(name, "vkDeviceWaitIdle") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&DeviceWaitIdle);
     if (std::strcmp(name, "vkDestroyImageView") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&DestroyImageView);
     if (std::strcmp(name, "vkWaitForFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&WaitForFences);
     if (std::strcmp(name, "vkWaitSemaphoresKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&WaitSemaphores);
@@ -375,6 +399,7 @@ Graphics::Context Probed(const Graphics::Context& context) {
     originalWaitSemaphores = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
     originalWaitForFences = context.Function<PFN_vkWaitForFences>("vkWaitForFences");
     originalDestroyImageView = context.Function<PFN_vkDestroyImageView>("vkDestroyImageView");
+    originalDeviceWaitIdle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle");
     auto probed = context;
     probed.functions = nullptr;
     probed.deviceProc = &Resolve;
@@ -657,6 +682,70 @@ void LongParkedChain(std::size_t length) {
     std::printf("a parked chain of %zu batches was destroyed\n", length);
 }
 
+void FailedWait(const Graphics::Context& context, const Graphics::Context& probed, bool later, bool missing) {
+    const std::string what = std::string(missing ? "a sync whose wait function is missing" : "a sync whose wait and device idle fail") + (later ? ", with a later batch in flight" : ", with no later batch in flight");
+    Hold hold(context);
+    std::weak_ptr<int> first;
+    unsigned completions = 0;
+    {
+        Graphics::Recorder recorder(probed, missing);
+        ReleaseOnExit release{hold};
+        recorder.Activate();
+        Graphics::BdaResources::NoteFinished(probed.device, 0);
+        Graphics::BdaResources user(probed);
+        first = KeepSentinel(recorder, 4096);
+        recorder.OnComplete([&] { ++completions; });
+        recorder.NotePendingWrite(HeldWrite, 256);
+        recorder.HoldNextSubmit(hold.semaphore, 1);
+        const auto serial = recorder.SubmitAndEpoch();
+        user.NoteUse(serial);
+        if (later) {
+            KeepSentinel(recorder);
+            recorder.Submit();
+        }
+        const auto inFlight = recorder.InFlightBatches();
+        const auto keptBytes = recorder.InFlightKeptBytes();
+        failedWaits = 0;
+        failedIdles = 0;
+        missingLookups = 0;
+        (missing ? missingWait : failWaits).store(true);
+        bool threw = false;
+        try {
+            recorder.Sync();
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        missingWait.store(false);
+        failWaits.store(false);
+        if (!threw) Fail(what + ": the sync did not report the failure");
+        if (missing ? missingLookups.load() != 1 : failedWaits.load() != 1 || failedIdles.load() != 1) Fail(what + ": the failure was not reached (" + std::to_string(missingLookups.load()) + " lookups, " + std::to_string(failedWaits.load()) + " waits, " + std::to_string(failedIdles.load()) + " idles failed)");
+        if (first.expired()) Fail(what + ": the batch's objects were destroyed while it was still held on the GPU");
+        if (recorder.Idle() || recorder.InFlightBatches() != inFlight || recorder.CompletedThrough() >= serial || recorder.InFlightKeptBytes() != keptBytes) Fail(what + ": the recorder stopped reporting the batch as in flight");
+        if (!Graphics::Recorder::SnapshotWriteOverlaps(HeldWrite, 256)) Fail(what + ": the batch's writes left the pending-write snapshot");
+        if (completions != 0) Fail(what + ": the completion of a batch no wait proved complete ran");
+        {
+            std::vector<std::unique_ptr<Graphics::BdaResources>> pressure;
+            const auto reclaimed = Graphics::BdaResources::FaultSlots(probed.device).reclaimed;
+            while (user.HoldsFaultSlot() && Graphics::BdaResources::FaultSlots(probed.device).reclaimed == reclaimed && pressure.size() < 256) {
+                pressure.push_back(std::make_unique<Graphics::BdaResources>(probed));
+                pressure.back()->NoteUse(std::numeric_limits<std::uint64_t>::max());
+            }
+            if (!user.HoldsFaultSlot()) Fail(what + ": the fault slot of a build the batch used was reclaimed while the batch was held on the GPU");
+        }
+        hold.Release();
+        try {
+            recorder.Sync();
+        } catch (const std::exception& error) {
+            Fail(what + ": the sync after the hold was released failed: " + error.what());
+        }
+        if (completions != 1) Fail(what + ": the completion ran " + std::to_string(completions) + " times once a wait proved the batch complete");
+        if (!recorder.Idle() || recorder.InFlightKeptBytes() != 0) Fail(what + ": the batch stayed in flight after a wait proved it complete");
+        Drain(recorder, what);
+    }
+    if (!first.expired()) Fail(what + ": the batch's objects outlived their recorder");
+    std::printf("%s: kept in flight until a later wait proved it complete\n", what.c_str());
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -689,6 +778,12 @@ int main(int argc, char** argv) {
             Timed("retired into a discarded batch", [&] { RetiredIntoDiscardedBatch(context); });
             Timed("held parked chain", [&] { HeldParkedChain(context, 64); });
             Timed("long parked chain", [&] { LongParkedChain(200000); });
+        }
+        if (part == "wait") {
+            ran = true;
+            Timed("failed wait, later batch", [&] { FailedWait(context, probed, true, false); });
+            Timed("failed wait, no later batch", [&] { FailedWait(context, probed, false, false); });
+            Timed("missing wait function", [&] { FailedWait(context, probed, true, true); });
         }
         if (!ran) Fail("no test part is named " + part);
         for (const auto& failure : failures) std::cerr << failure << '\n';
