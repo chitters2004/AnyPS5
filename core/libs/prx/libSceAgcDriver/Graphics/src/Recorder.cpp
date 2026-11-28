@@ -1450,6 +1450,21 @@ Recorder::~Recorder() {
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
     }
+    // A batch no wait proved complete is finished once a device idle proves it, or released without
+    // its completions once the device is lost (Vulkan then counts its work as done, its results
+    // never land). Any other outcome would destroy objects the GPU may still use: the process stops.
+    if (!inFlight.empty()) {
+        const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+        if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
+            std::fprintf(stderr, "[gpu] recorder teardown: %zu batches are still in flight and the device idle failed (Vulkan result %d)\n", inFlight.size(), static_cast<int>(idle));
+            std::terminate();
+        }
+        if (idle == VK_ERROR_DEVICE_LOST) std::fprintf(stderr, "[gpu] recorder teardown: the device is lost, %zu batches in flight are released without their completions\n", inFlight.size());
+        while (!inFlight.empty()) {
+            if (idle == VK_ERROR_DEVICE_LOST) inFlight.front()->completions.clear();
+            finish(false, 4);
+        }
+    }
     ForgetHtileMasks_nid_no_patch(id);
     progressWatcher.reset();
     holdKept.clear();
@@ -1472,8 +1487,8 @@ Recorder::~Recorder() {
         std::lock_guard lock(liveRecordersMutex);
         liveRecorders.erase(std::remove(liveRecorders.begin(), liveRecorders.end(), id), liveRecorders.end());
     }
-    // Sync() above completed every batch, so every timeline wait in progress on this recorder
-    // returns now; the semaphore is destroyed only once they all left it.
+    // Every batch is finished above, so every timeline wait in progress on this recorder returns
+    // now; the semaphore is destroyed only once they all left it.
     while (WaitersOf(id).load(std::memory_order_acquire) != 0) std::this_thread::yield();
     // The kept objects of every batch this thread finished (Sync() above included) belong to the
     // device that is going away: destroyed now, here (no hand-off: nothing should stay in flight
@@ -1516,7 +1531,8 @@ Recorder::~Recorder() {
     spare.clear();
     for (const auto pool : sparePools) context.Function<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(context.device, pool, nullptr);
     sparePools.clear();
-    // Sync() above waited for every batch, so no submission still signals the timeline.
+    // Every batch finished above (waited for, proved complete by the idle, or lost), so no submission
+    // still signals the timeline.
     if (timeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, timeline, nullptr);
     timeline = VK_NULL_HANDLE;
 }
