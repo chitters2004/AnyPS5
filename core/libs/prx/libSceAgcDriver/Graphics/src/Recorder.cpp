@@ -3597,15 +3597,21 @@ void Recorder::beginSamples(Batch& batch) {
 void Recorder::readSamples(Batch& batch) {
     if (sampleCounterState > 0) return;
     if (batch.samples == VK_NULL_HANDLE || !batch.submitted) return;
+    const auto getResults = context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults");
     std::uint64_t total = 0;
-    for (const auto pool : batch.endedSamples) {
+    VkResult result = VK_SUCCESS;
+    const auto read = [&](VkQueryPool pool) {
         std::uint64_t samples = 0;
-        Check(context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, pool, 0, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults occlusion");
+        if (result == VK_SUCCESS) result = getResults(context.device, pool, 0, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
         total += samples;
+    };
+    for (const auto pool : batch.endedSamples) read(pool);
+    read(batch.samples);
+    if (result != VK_SUCCESS) {
+        std::fprintf(stderr, "[gpu] the occlusion samples of a finished batch were lost: vkGetQueryPoolResults returned %d\n", static_cast<int>(result));
+        return;
     }
-    std::uint64_t samples = 0;
-    Check(context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, batch.samples, 0, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults occlusion");
-    samplesPassed.fetch_add(total + samples, std::memory_order_acq_rel);
+    samplesPassed.fetch_add(total, std::memory_order_acq_rel);
 }
 
 void Recorder::readGpuTiming(Batch& batch) {
@@ -5532,11 +5538,15 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
     auto batch = std::move(inFlight.front());
     inFlight.pop_front();
     inFlightKeptBytes -= batch->keptBytes + batch->parkedBytes;
-    // The batch's writes stay published until its completions ran, on every exit path.
+    // On every exit path the batch leaves the label table (a later label to the same dword already
+    // replaced its entry and belongs to another batch) and releases its handles, and its writes
+    // stay published until its completions ran.
     struct Finishing {
         Recorder& recorder;
         Batch* batch;
         ~Finishing() {
+            recorder.removeLabels(*batch);
+            recorder.release(*batch);
             for (auto** link = &recorder.finishing; *link != nullptr; link = &(*link)->nextFinishing) {
                 if (*link == batch) {
                     *link = batch->nextFinishing;
@@ -5562,28 +5572,25 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
     } finishingScope{*this, batch.get()};
     batch->nextFinishing = finishing;
     finishing = batch.get();
-    if (result != VK_SUCCESS) {
-        release(*batch);
-        Check(result, fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder");
-    }
+    if (result != VK_SUCCESS) Check(result, fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder");
+    readSamples(*batch);
+    // The GPU timing and the ring entry are diagnostics: a failure leaves the ring slot to its
+    // previous batch (CompletedBatches counts this serial missing) and never skips the completions.
     try {
         readGpuTiming(*batch);
-    } catch (...) {
-    }
-    readSamples(*batch);
-    if (batch->serial != 0) {
-        std::lock_guard ringLock(completedMutex);
-        auto& entry = completed[batch->serial % completed.size()];
-        entry.serial = batch->serial;
-        entry.gpuStartNs = batch->gpuStartNs;
-        entry.gpuEndNs = batch->gpuEndNs;
-        entry.submittedAt = batch->submittedAt;
-        entry.fenceSeenAt = std::chrono::steady_clock::now();
-        entry.readGeneration = batch->readGeneration;
-        entry.reads.clear();
-        if (FlipReadCheck()) {
-            entry.reads = notedReads(*batch);
+        if (batch->serial != 0) {
+            auto reads = FlipReadCheck() ? notedReads(*batch) : decltype(Completed::reads){};
+            std::lock_guard ringLock(completedMutex);
+            auto& entry = completed[batch->serial % completed.size()];
+            entry.serial = batch->serial;
+            entry.gpuStartNs = batch->gpuStartNs;
+            entry.gpuEndNs = batch->gpuEndNs;
+            entry.submittedAt = batch->submittedAt;
+            entry.fenceSeenAt = std::chrono::steady_clock::now();
+            entry.readGeneration = batch->readGeneration;
+            entry.reads = std::move(reads);
         }
+    } catch (...) {
     }
     // Completions store GPU results to guest memory; a failing one is reported, the rest still run.
     // Timed (APS5_PROFILE_DRAW) with the release of the kept objects: both run under whichever hold
@@ -5610,6 +5617,8 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
                 else if (count % kDeferredFailureEvery == 0) std::fprintf(stderr, "[gpu] deferred write-back failed with an unaligned BDA access at pc 0x%x %llu times so far; latest: %s\n", error.instruction, static_cast<unsigned long long>(count), error.what());
             } catch (const std::exception& error) {
                 AgcDriver::LogCoalescedStderr_nid_no_patch("[gpu] deferred write-back failed: %s\n", error.what());
+            } catch (...) {
+                std::fprintf(stderr, "[gpu] deferred write-back failed with a non-standard exception\n");
             }
         }
     }
@@ -5626,7 +5635,7 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
         // To this thread's unlock (see ReleaseDeferredKeeps); the completions go with the objects,
         // their captures hold the same ones. The push comes first: a failed one (the list's growth)
         // destroys the batch's objects here, under the mutex, counts nothing the destructor would
-        // wait for and must not escape (the rest of finish() releases the fence and command buffer).
+        // wait for and must not escape (the finishing guard releases the fence and command buffer).
         try {
             DeferredBatches().push_back({std::move(batch->kept), std::move(batch->completions), ParkedBatches{batch->parked.release(), [](void* parked) { delete static_cast<Batch*>(parked); }}});
             deferredPending.fetch_add(1, std::memory_order_acq_rel);
@@ -5642,10 +5651,6 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
         holdCounters.keptReleaseMs += std::chrono::duration<double, std::milli>(now - keptStart).count();
         holdCounters.completionMs += std::chrono::duration<double, std::milli>(now - completionStart).count();
     }
-    // The batch's label entries leave the table (a later label to the same dword already replaced
-    // its entry and belongs to another batch). Correctness never depended on this removal.
-    removeLabels(*batch);
-    release(*batch);
 }
 
 void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
