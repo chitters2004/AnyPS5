@@ -1076,9 +1076,10 @@ private:
     // `source` is the CountSync source the wait is attributed to.
     VkResult awaitBatch(Batch& batch, int source);
     void finish(bool wait, int source, bool releaseNow = false);
+    void drainForTeardown() noexcept;
     void discard(std::unique_ptr<Batch> batch) noexcept;
     void park(std::unique_ptr<Batch> batch) noexcept;
-    void removeLabels(Batch& batch);
+    void removeLabels(Batch& batch) noexcept;
     void release(Batch& batch) noexcept;
     static bool overlaps(const Batch& batch, std::uint64_t address, std::uint64_t end);
     static std::optional<ReadKind> readOverlap(const Batch& batch, std::uint64_t address, std::uint64_t end, std::optional<ReadKind> only = std::nullopt);

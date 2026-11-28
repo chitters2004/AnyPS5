@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -135,6 +136,8 @@ struct Outcome {
     bool lostWhileHeld = false;
     bool failed = false;
     bool waited = false;
+    std::size_t inFlightAfter = 0;
+    unsigned completions = 0;
 };
 
 void ArmAllocationFailure(std::size_t allocations) {
@@ -174,6 +177,7 @@ Outcome HeldSubmit(const Graphics::Context& context, std::size_t failAfter) {
         ReleaseOnExit release{hold};
         recorder.Activate();
         watch = KeepSentinel(recorder);
+        recorder.OnComplete([&] { ++outcome.completions; });
         recorder.NotePendingWrite(HeldWrite, 256);
         RecordMarker(context, recorder, marker.buffer);
         recorder.HoldNextSubmit(hold.semaphore, 1);
@@ -185,6 +189,7 @@ Outcome HeldSubmit(const Graphics::Context& context, std::size_t failAfter) {
         }
         outcome.failed = DisarmAllocationFailure();
         outcome.lostWhileHeld = watch.expired();
+        outcome.inFlightAfter = recorder.InFlightBatches();
         hold.Release();
         static_cast<void>(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device));
         outcome.executed = marker.Executed();
@@ -194,8 +199,17 @@ Outcome HeldSubmit(const Graphics::Context& context, std::size_t failAfter) {
     return outcome;
 }
 
-void SubmitSweep(const Graphics::Context& context) {
-    const std::string what = "a submit of a batch held on the GPU";
+void CheckSubmit(const std::string& at, const Outcome& outcome, std::size_t inFlightBefore, std::size_t& failedAfterSubmit) {
+    if (outcome.executed && outcome.lostWhileHeld) Fail(at + ": the kept object was destroyed while the batch was still held on the GPU");
+    if (!outcome.executed && !outcome.threw) Fail(at + ": the submit neither ran the batch nor reported the failure");
+    if (outcome.executed && outcome.completions != 1) Fail(at + ": the completion of the batch that ran ran " + std::to_string(outcome.completions) + " times");
+    if (!outcome.executed || !outcome.threw) return;
+    ++failedAfterSubmit;
+    if (outcome.inFlightAfter != inFlightBefore + 1) Fail(at + ": the submit threw after the batch reached the GPU and the batch left the in-flight list");
+}
+
+void SubmitSweep(const Graphics::Context& context, bool afterSubmitExpected) {
+    const std::string what = std::string("a submit of a batch held on the GPU") + (afterSubmitExpected ? ", with the capture trace on" : "");
 #ifdef APS5_AGC_ALLOCATION_COUNT
     std::size_t cases = 0;
     std::size_t failedAfterSubmit = 0;
@@ -204,15 +218,13 @@ void SubmitSweep(const Graphics::Context& context) {
         const auto outcome = HeldSubmit(context, failAfter);
         if (!outcome.failed) break;
         ++cases;
-        const auto at = what + ", failing allocation " + std::to_string(failAfter);
-        if (outcome.executed && outcome.lostWhileHeld) Fail(at + ": the kept object was destroyed while the batch was still held on the GPU");
-        if (outcome.executed && outcome.threw) ++failedAfterSubmit;
-        if (!outcome.executed && !outcome.threw) Fail(at + ": the submit neither ran the batch nor reported the failure");
+        CheckSubmit(what + ", failing allocation " + std::to_string(failAfter), outcome, 0, failedAfterSubmit);
     }
     if (cases == 0) Fail(what + ": the submit made no allocation to fail");
-    if (failedAfterSubmit != 0) Fail(what + ": " + std::to_string(failedAfterSubmit) + " failed allocations threw after the batch reached the GPU");
+    if (afterSubmitExpected && failedAfterSubmit == 0) Fail(what + ": no failed allocation came after the batch reached the GPU");
     std::printf("%s: %zu allocations failed one at a time, %zu threw after the batch reached the GPU\n", what.c_str(), cases, failedAfterSubmit);
 #else
+    static_cast<void>(afterSubmitExpected);
     const auto outcome = HeldSubmit(context, 0);
     if (outcome.lostWhileHeld || !outcome.executed) Fail(what + ": the batch did not run while keeping its objects");
     std::printf("%s: skipped the allocation sweep, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
@@ -263,6 +275,7 @@ Outcome GrowingSubmit(const Graphics::Context& context, std::size_t submits, std
             recorder.Submit();
         }
         watch = KeepSentinel(recorder);
+        recorder.OnComplete([&] { ++outcome.completions; });
         recorder.NotePendingWrite(HeldWrite, 256);
         RecordMarker(context, recorder, marker.buffer);
         recorder.HoldNextSubmit(hold.semaphore, 1);
@@ -274,6 +287,7 @@ Outcome GrowingSubmit(const Graphics::Context& context, std::size_t submits, std
         }
         outcome.failed = DisarmAllocationFailure();
         outcome.lostWhileHeld = watch.expired();
+        outcome.inFlightAfter = recorder.InFlightBatches();
         earlierLost = static_cast<std::size_t>(std::count_if(earlier.begin(), earlier.end(), [](const auto& object) { return object.expired(); }));
         hold.Release();
         static_cast<void>(context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device));
@@ -285,8 +299,8 @@ Outcome GrowingSubmit(const Graphics::Context& context, std::size_t submits, std
 }
 #endif
 
-void InFlightGrowth(const Graphics::Context& context) {
-    const std::string what = "a submit that grows the in-flight list behind held batches";
+void InFlightGrowth(const Graphics::Context& context, bool afterSubmitExpected) {
+    const std::string what = std::string("a submit that grows the in-flight list behind held batches") + (afterSubmitExpected ? ", with the capture trace on" : "");
 #ifdef APS5_AGC_ALLOCATION_COUNT
     const auto growth = FindInFlightGrowth(context);
     if (growth.submit == 0) {
@@ -294,6 +308,7 @@ void InFlightGrowth(const Graphics::Context& context) {
         return;
     }
     std::size_t cases = 0;
+    std::size_t failedAfterSubmit = 0;
     for (std::size_t failAfter = 0; failAfter < growth.allocations; ++failAfter) {
         std::size_t earlierLost = 0;
         const auto outcome = GrowingSubmit(context, growth.submit, failAfter, earlierLost);
@@ -303,14 +318,14 @@ void InFlightGrowth(const Graphics::Context& context) {
             continue;
         }
         ++cases;
-        if (outcome.executed && outcome.lostWhileHeld) Fail(at + ": the kept object was destroyed while the batch was still held on the GPU");
-        if (outcome.executed && outcome.threw) Fail(at + ": the submit threw after the batch reached the GPU");
-        if (!outcome.executed && !outcome.threw) Fail(at + ": the submit neither ran the batch nor reported the failure");
+        CheckSubmit(at, outcome, growth.submit - 1, failedAfterSubmit);
         if (earlierLost != 0) Fail(at + ": " + std::to_string(earlierLost) + " objects kept by earlier held batches were destroyed");
     }
-    std::printf("%s: submit %zu grew the list with %zu allocations, each failed in turn\n", what.c_str(), growth.submit, cases);
+    if (afterSubmitExpected && failedAfterSubmit == 0) Fail(what + ": no failed allocation came after the batch reached the GPU");
+    std::printf("%s: submit %zu grew the list with %zu allocations, each failed in turn, %zu after the batch reached the GPU\n", what.c_str(), growth.submit, cases, failedAfterSubmit);
 #else
     static_cast<void>(context);
+    static_cast<void>(afterSubmitExpected);
     std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
 #endif
 }
@@ -337,6 +352,7 @@ std::atomic<unsigned> failedWaits{0};
 std::atomic<unsigned> idleCalls{0};
 std::atomic<bool> idleProves{false};
 std::atomic<unsigned> missingLookups{0};
+std::atomic<unsigned> lostWaits{0};
 
 void SetBatchFences(bool fences) {
 #ifdef _WIN32
@@ -363,6 +379,9 @@ VKAPI_ATTR VkResult VKAPI_CALL WaitSemaphores(VkDevice device, const VkSemaphore
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL WaitForFences(VkDevice device, std::uint32_t count, const VkFence* fences, VkBool32 waitAll, std::uint64_t timeout) {
+    for (auto lost = lostWaits.load(); lost != 0;) {
+        if (lostWaits.compare_exchange_weak(lost, lost - 1)) return VK_ERROR_DEVICE_LOST;
+    }
     if (failWaits.load()) {
         failedWaits.fetch_add(1);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -850,6 +869,156 @@ void ProfiledWaitSweep(const Graphics::Context& context) {
 #endif
 }
 
+#ifdef APS5_AGC_ALLOCATION_COUNT
+template <typename Case>
+std::size_t SweepFinish(const std::string& what, Case&& run) {
+    std::size_t cases = 0;
+    for (std::size_t failAfter = 0;; ++failAfter) {
+        Require(failAfter < 4096, what + ": the allocation sweep did not end");
+        if (!run(what + ", failing allocation " + std::to_string(failAfter), failAfter)) break;
+        ++cases;
+    }
+    if (cases == 0) Fail(what + ": the sync made no allocation to fail");
+    return cases;
+}
+#endif
+
+void FlipReadSweep(const Graphics::Context& context) {
+    const std::string what = "a sync finishing a labelled batch while the flip read check runs out of memory";
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    const auto cases = SweepFinish(what, [&](const std::string& at, std::size_t failAfter) {
+        unsigned completions = 0;
+        std::size_t labels = 0;
+        std::weak_ptr<int> kept;
+        bool failed = false;
+        {
+            Graphics::Recorder recorder(context, true);
+            recorder.Activate();
+            const std::uint32_t value = 1;
+            recorder.NoteLabel(OuterWrite, std::as_bytes(std::span(&value, 1)), 1, 0);
+            recorder.NotePendingRead(InnerWrite, 256, Graphics::Recorder::ReadKind::AddressBased);
+            kept = KeepSentinel(recorder);
+            recorder.OnComplete([&] { ++completions; });
+            recorder.Submit();
+            ArmAllocationFailure(failAfter);
+            try {
+                recorder.Sync();
+            } catch (const std::exception&) {
+            }
+            failed = DisarmAllocationFailure();
+            Drain(recorder, at);
+            labels = recorder.PendingLabels();
+        }
+        if (completions != 1) Fail(at + ": the completion ran " + std::to_string(completions) + " times");
+        if (labels != 0) Fail(at + ": " + std::to_string(labels) + " label entries of the finished batch stayed in the table");
+        if (!kept.expired()) Fail(at + ": the kept object outlived its recorder");
+        return failed;
+    });
+    std::printf("%s: %zu allocations failed one at a time, each batch retired once\n", what.c_str(), cases);
+#else
+    static_cast<void>(context);
+    std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
+#endif
+}
+
+void SampledSyncSweep(const Graphics::Context& context, bool segments) {
+    const std::string what = segments ? "a sync and sample read of a batch with occlusion segments while an allocation fails" : "a sync and sample read of a batch with an occlusion query while an allocation fails";
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    if (segments && !context.bufferDeviceAddress) {
+        std::printf("%s: skipped, the device has no buffer device addresses for the GPU sample counter\n", what.c_str());
+        return;
+    }
+    auto sampled = context;
+    if (!segments) sampled.bufferDeviceAddress = false;
+    const auto cases = SweepFinish(what, [&](const std::string& at, std::size_t failAfter) {
+        unsigned completions = 0;
+        std::weak_ptr<int> kept;
+        bool failed = false;
+        {
+            Graphics::Recorder recorder(sampled, true);
+            recorder.Activate();
+            recorder.Commands();
+            recorder.CountSamples();
+            if (segments) {
+                const auto closed = Graphics::Recorder::SampleDumpCounts().segmentsClosed;
+                recorder.PrepareSampleSlot();
+                recorder.NoteSampledDraw(recorder.Commands());
+                recorder.EndPassSamples();
+                if (Graphics::Recorder::SampleDumpCounts().segmentsClosed == closed) Fail(at + ": no occlusion segment was recorded");
+            }
+            kept = KeepSentinel(recorder);
+            recorder.OnComplete([&] { ++completions; });
+            recorder.Submit();
+            ArmAllocationFailure(failAfter);
+            try {
+                recorder.Sync();
+                static_cast<void>(recorder.SamplesTotal());
+            } catch (const std::exception&) {
+            }
+            failed = DisarmAllocationFailure();
+            Drain(recorder, at);
+        }
+        if (completions != 1) Fail(at + ": the completion ran " + std::to_string(completions) + " times");
+        if (!kept.expired()) Fail(at + ": the kept object outlived its recorder");
+        return failed;
+    });
+    std::printf("%s: %zu allocations failed one at a time without ending the process\n", what.c_str(), cases);
+#else
+    static_cast<void>(context);
+    static_cast<void>(segments);
+    std::printf("%s: skipped, the driver's allocator is wrapped only in MinGW and Linux x86-64 test builds\n", what.c_str());
+#endif
+}
+
+void TeardownAfterLostWait(const Graphics::Context& probed) {
+    const std::string what = "a recorder torn down while the wait for its first batch reports a lost device";
+    unsigned first = 0;
+    unsigned second = 0;
+    std::weak_ptr<int> kept;
+    {
+        Graphics::Recorder recorder(probed, false);
+        recorder.Activate();
+        recorder.OnComplete([&] { ++first; });
+        recorder.Submit();
+        kept = KeepSentinel(recorder);
+        recorder.OnComplete([&] { ++second; });
+        recorder.Submit();
+        if (recorder.InFlightBatches() != 2) Fail(what + ": the two batches were not in flight together");
+        lostWaits.store(1);
+    }
+    if (lostWaits.exchange(0) != 0) Fail(what + ": the teardown made no wait");
+    if (first != 0) Fail(what + ": the completion of the batch whose wait failed ran");
+    if (second != 1) Fail(what + ": the completion of the later batch ran " + std::to_string(second) + " times");
+    if (!kept.expired()) Fail(what + ": the later batch's objects outlived their recorder");
+    std::printf("%s: the later batch was still retired once\n", what.c_str());
+}
+
+std::weak_ptr<int> stuckKept;
+Hold* stuckHold = nullptr;
+
+void StuckTeardown(const Graphics::Context& context, const Graphics::Context& probed) {
+    const std::string what = "a recorder torn down while its held batch can neither be waited for nor idled";
+    Hold hold(context);
+    stuckHold = &hold;
+    std::set_terminate([] {
+        const bool alive = !stuckKept.expired();
+        std::printf("%s\n", alive ? "teardown stopped the process with the held batch's objects alive: STUCK-TEARDOWN-TERMINATED" : "teardown stopped the process after destroying the held batch's objects");
+        std::fflush(stdout);
+        if (stuckHold != nullptr) stuckHold->Release();
+        std::_Exit(alive ? 0 : 1);
+    });
+    {
+        Graphics::Recorder recorder(probed, false);
+        recorder.Activate();
+        stuckKept = KeepSentinel(recorder, 4096);
+        recorder.HoldNextSubmit(hold.semaphore, 1);
+        recorder.Submit();
+        failWaits.store(true);
+    }
+    failWaits.store(false);
+    Fail(what + ": the teardown returned" + (stuckKept.expired() ? " after destroying the held batch's objects" : ""));
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -865,8 +1034,14 @@ int main(int argc, char** argv) {
         const auto probed = Probed(context);
         if (part == "submit") {
             ran = true;
-            Timed("submit sweep", [&] { SubmitSweep(context); });
-            Timed("in-flight growth", [&] { InFlightGrowth(context); });
+            Timed("submit sweep", [&] { SubmitSweep(context, false); });
+            Timed("in-flight growth", [&] { InFlightGrowth(context, false); });
+        }
+        if (part == "capture") {
+            ran = true;
+            Require(std::getenv("APS5_CAPTURE_TRACE") != nullptr, "the capture part runs with APS5_CAPTURE_TRACE set");
+            Timed("submit sweep, capture trace", [&] { SubmitSweep(context, true); });
+            Timed("in-flight growth, capture trace", [&] { InFlightGrowth(context, true); });
         }
         if (part == "finish") {
             ran = true;
@@ -899,6 +1074,24 @@ int main(int argc, char** argv) {
             ran = true;
             Require(std::getenv("APS5_PROFILE_DRAW") != nullptr, "the profile part runs with APS5_PROFILE_DRAW set");
             Timed("profiled wait sweep", [&] { ProfiledWaitSweep(context); });
+        }
+        if (part == "flipread") {
+            ran = true;
+            Require(std::getenv("APS5_FLIP_READ_CHECK") != nullptr, "the flipread part runs with APS5_FLIP_READ_CHECK set");
+            Timed("flip read sweep", [&] { FlipReadSweep(context); });
+        }
+        if (part == "samples") {
+            ran = true;
+            Timed("sampled sync sweep", [&] { SampledSyncSweep(context, false); });
+            Timed("segmented sync sweep", [&] { SampledSyncSweep(context, true); });
+        }
+        if (part == "teardown") {
+            ran = true;
+            Timed("teardown after a lost wait", [&] { TeardownAfterLostWait(probed); });
+        }
+        if (part == "stuck") {
+            ran = true;
+            StuckTeardown(context, probed);
         }
         if (!ran) Fail("no test part is named " + part);
         for (const auto& failure : failures) std::cerr << failure << '\n';

@@ -222,12 +222,15 @@ struct SamplePoolCache {
     AgcDriver::Mutex mutex;
     std::vector<VkQueryPool> free;
     bool closed = false;
-    void put(VkQueryPool pool) {
+    void put(VkQueryPool pool) noexcept {
         {
             std::lock_guard lock(mutex);
             if (!closed && free.size() < 256) {
-                free.push_back(pool);
-                return;
+                try {
+                    free.push_back(pool);
+                    return;
+                } catch (const std::bad_alloc&) {
+                }
             }
         }
         destroy(device, pool, nullptr);
@@ -1448,12 +1451,38 @@ Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(co
     }
 }
 
-Recorder::~Recorder() {
-    try {
-        Sync();
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
+void Recorder::drainForTeardown() noexcept {
+    for (;;) {
+        const auto before = inFlight.size();
+        try {
+            Sync();
+            return;
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
+        } catch (...) {
+            std::fprintf(stderr, "[gpu] recorder teardown: a non-standard exception\n");
+        }
+        if (inFlight.empty()) return;
+        if (inFlight.size() >= before) break;
     }
+    const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
+    if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) {
+        std::fprintf(stderr, "[gpu] recorder teardown: %zu batches could not be waited for and the device did not idle (Vulkan result %d)\n", inFlight.size(), static_cast<int>(idle));
+        std::terminate();
+    }
+    while (!inFlight.empty()) {
+        try {
+            finish(false, 4, true);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[gpu] recorder teardown after a device idle: %s\n", error.what());
+        } catch (...) {
+            std::fprintf(stderr, "[gpu] recorder teardown after a device idle: a non-standard exception\n");
+        }
+    }
+}
+
+Recorder::~Recorder() {
+    drainForTeardown();
     ForgetHtileMasks_nid_no_patch(id);
     progressWatcher.reset();
     holdKept.clear();
@@ -1476,10 +1505,11 @@ Recorder::~Recorder() {
         std::lock_guard lock(liveRecordersMutex);
         liveRecorders.erase(std::remove(liveRecorders.begin(), liveRecorders.end(), id), liveRecorders.end());
     }
-    // Sync() above completed every batch, so every timeline wait in progress on this recorder
-    // returns now; the semaphore is destroyed only once they all left it.
+    // drainForTeardown() above completed every batch (or a device idle proved them complete), so
+    // every timeline wait in progress on this recorder returns now; the semaphore is destroyed
+    // only once they all left it.
     while (WaitersOf(id).load(std::memory_order_acquire) != 0) std::this_thread::yield();
-    // The kept objects of every batch this thread finished (Sync() above included) belong to the
+    // The kept objects of every batch this thread finished (the drain above included) belong to the
     // device that is going away: destroyed now, here (no hand-off: nothing should stay in flight
     // behind this thread); the release thread is then stopped and joined (it drains its queue
     // first, holding no mutex this thread holds: the destructors take only their caches' own
@@ -5578,15 +5608,27 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
     } finishingScope{*this, batch.get()};
     batch->nextFinishing = finishing;
     finishing = batch.get();
-    if (result != VK_SUCCESS) {
-        release(*batch);
-        Check(result, fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder");
-    }
+    // The batch's label entries leave the table (a later label to the same dword already replaced
+    // its entry and belongs to another batch) and its fence and command buffer are released on
+    // every exit path. Correctness never depended on the label removal.
+    struct Retiring {
+        Recorder& recorder;
+        Batch& batch;
+        ~Retiring() {
+            recorder.removeLabels(batch);
+            recorder.release(batch);
+        }
+    } retiring{*this, *batch};
+    if (result != VK_SUCCESS) Check(result, fenceless ? "vkWaitSemaphoresKHR recorder" : "vkWaitForFences recorder");
     try {
         readGpuTiming(*batch);
     } catch (...) {
     }
-    readSamples(*batch);
+    try {
+        readSamples(*batch);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[samples] the occlusion samples of batch %llu are lost: %s\n", static_cast<unsigned long long>(batch->serial), error.what());
+    }
     if (batch->serial != 0) {
         std::lock_guard ringLock(completedMutex);
         auto& entry = completed[batch->serial % completed.size()];
@@ -5598,7 +5640,11 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
         entry.readGeneration = batch->readGeneration;
         entry.reads.clear();
         if (FlipReadCheck()) {
-            entry.reads = notedReads(*batch);
+            try {
+                entry.reads = notedReads(*batch);
+            } catch (const std::bad_alloc&) {
+                std::fprintf(stderr, "[gpu] the flip read check lost the reads of batch %llu: out of memory\n", static_cast<unsigned long long>(batch->serial));
+            }
         }
     }
     // Completions store GPU results to guest memory; a failing one is reported, the rest still run.
@@ -5618,14 +5664,20 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
                 static std::mutex failuresMutex;
                 static std::unordered_map<std::uint32_t, std::uint64_t> failures;
                 constexpr std::uint64_t kDeferredFailureFirst = 8, kDeferredFailureEvery = 1024;
-                const auto count = [&] {
+                const auto count = [&]() -> std::uint64_t {
                     std::lock_guard lock(failuresMutex);
-                    return ++failures[error.instruction];
+                    try {
+                        return ++failures[error.instruction];
+                    } catch (const std::bad_alloc&) {
+                        return 1;
+                    }
                 }();
                 if (count <= kDeferredFailureFirst) std::fprintf(stderr, "[gpu] deferred write-back failed: %s\n", error.what());
                 else if (count % kDeferredFailureEvery == 0) std::fprintf(stderr, "[gpu] deferred write-back failed with an unaligned BDA access at pc 0x%x %llu times so far; latest: %s\n", error.instruction, static_cast<unsigned long long>(count), error.what());
             } catch (const std::exception& error) {
                 AgcDriver::LogCoalescedStderr_nid_no_patch("[gpu] deferred write-back failed: %s\n", error.what());
+            } catch (...) {
+                std::fprintf(stderr, "[gpu] deferred write-back failed with a non-standard exception\n");
             }
         }
     }
@@ -5659,10 +5711,6 @@ void Recorder::finish(bool wait, int source, bool releaseNow) {
         holdCounters.keptReleaseMs += std::chrono::duration<double, std::milli>(now - keptStart).count();
         holdCounters.completionMs += std::chrono::duration<double, std::milli>(now - completionStart).count();
     }
-    // The batch's label entries leave the table (a later label to the same dword already replaced
-    // its entry and belongs to another batch). Correctness never depended on this removal.
-    removeLabels(*batch);
-    release(*batch);
 }
 
 void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
@@ -5708,7 +5756,7 @@ void Recorder::park(std::unique_ptr<Batch> batch) noexcept {
     inFlightKeptBytes += bytes;
 }
 
-void Recorder::removeLabels(Batch& batch) {
+void Recorder::removeLabels(Batch& batch) noexcept {
     if (!batch.labelDwords.empty() || !batch.wideLabels.empty()) {
         std::lock_guard tableLock(labelTableMutex);
         for (const auto dword : batch.labelDwords) {
