@@ -499,7 +499,13 @@ void JoinReleaseThread() {
 // The unlock hook: hands what this thread deferred to the release thread, or destroys it here
 // (APS5_RELEASE_ON_UNLOCK=1, the queue is full or stopping, or the hand-off cannot be made).
 void ReleaseDeferredKeeps() {
-    if (DeferredBatches().empty()) return;
+    std::vector<DeferredBatch>* deferred = nullptr;
+    try {
+        deferred = &DeferredBatches();
+    } catch (...) {
+        return;
+    }
+    if (deferred->empty()) return;
     // Taken off the thread's list first: a destructor that took and released the mutex (none is
     // known to) would re-enter here and must find nothing.
     auto releasing = TakeDeferred();
