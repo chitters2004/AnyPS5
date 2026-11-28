@@ -1426,6 +1426,7 @@ void StagingKeepCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarnes
     RequireCount(DepthFastClearHarness::Draw(device, shaders, surface, {.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}, PatternExtent, PatternPixels), PatternTexels, "a 192x136 D32 depth surface writing depth 0.25 with direct depth copies and transfer passes off");
     static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(plane), 4u * PlaneBytes));
     FillPlane(plane, 0.5f);
+    const bool watched = AgcDriver::GuestMemory::WriteWatched() && AgcDriver::GuestMemory::Watched(Address(plane), PlaneBytes);
     const auto target = Target(surface, PatternExtent);
     std::weak_ptr<AgcDriver::Graphics::DeviceBuffer> staging;
     bool recorded = false;
@@ -1467,7 +1468,8 @@ void StagingKeepCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarnes
     AgcDriver::Graphics::SetDirectDepthCopy(true);
     AgcDriver::Graphics::SetDepthTransferPasses(true);
     if (!recorded) {
-        skipped.push_back(what + ": the bind recorded no copy through the staging buffer (the CPU write was not seen)");
+        if (watched) failures.push_back(what + ": the plane is write-watched and the bind recorded no copy through the staging buffer");
+        else skipped.push_back(what + ": the plane is not write-watched here, so the bind saw no CPU write to copy");
         return;
     }
     if (heldOwners < 2) failures.push_back(what + ": the held batch did not keep the staging buffer its copy names, so only the surface's mirror owned it");
