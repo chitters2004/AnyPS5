@@ -159,7 +159,10 @@ public:
         try {
             AgcDriver::Graphics::StorageTexture::FlushPending(Address(), bytes, nullptr, "test release");
         } catch (const std::exception& error) {
-            std::fprintf(stderr, "discarded copied writer: the color target's release flush failed: %s\n", error.what());
+            if (std::string(error.what()).find("injected failure") == std::string::npos) {
+                std::fprintf(stderr, "discarded copied writer: the color target's release flush failed: %s\n", error.what());
+                std::_Exit(1);
+            }
         }
         GuestAllocations::Mutation().Remove(block);
 #ifdef _WIN32
