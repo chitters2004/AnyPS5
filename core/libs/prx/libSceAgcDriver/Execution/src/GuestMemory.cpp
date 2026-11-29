@@ -3310,14 +3310,14 @@ static void storeGuestBytes(std::uint64_t address, std::span<const std::byte> so
     if (width == sizeof(std::uint64_t)) {
         std::uint64_t word = 0;
         std::memcpy(&word, source.data(), sizeof(word));
-        std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).store(word, std::memory_order_release);
+        std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).store(word, std::memory_order_relaxed);
         return;
     }
     if (width == sizeof(std::uint32_t)) {
         for (std::size_t at = 0; at < source.size(); at += sizeof(std::uint32_t)) {
             std::uint32_t word = 0;
             std::memcpy(&word, source.data() + at, sizeof(word));
-            std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(address + at)).store(word, std::memory_order_release);
+            std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(address + at)).store(word, std::memory_order_relaxed);
         }
         return;
     }
