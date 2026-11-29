@@ -67,6 +67,7 @@ struct MockDevice {
     VkResult waitResult = VK_SUCCESS;
     VkResult pollResult = VK_SUCCESS;
     VkResult idleResult = VK_SUCCESS;
+    std::string_view missingFunction;
 };
 
 MockDevice mock;
@@ -256,7 +257,7 @@ PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
         {"vkCmdDispatch", reinterpret_cast<PFN_vkVoidFunction>(mockCmdDispatch)},
     };
     const auto it = table.find(name);
-    return it == table.end() ? nullptr : it->second;
+    return it == table.end() || it->first == mock.missingFunction ? nullptr : it->second;
 }
 
 Context mockContext() {
@@ -481,6 +482,26 @@ void SubmitFailure(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void FailedConstruction(Mode mode) {
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto before = Make(mode)->Id();
+    mock.missingFunction = "vkCmdDispatch";
+    bool failed = false;
+    try {
+        Recorder recorder(mockContext(), mode != Mode::NoTimeline);
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    mock.missingFunction = {};
+    Expect(mode, failed, "a recorder was made on a device without vkCmdDispatch");
+    {
+        const auto after = Make(mode);
+        Expect(mode, after->Id() == before + 2 && !Recorder::Alive(before + 1), "a recorder whose construction failed is still listed as alive");
+    }
+    ExpectNoLeaks(mode);
+}
+
 void FailedWait(Mode mode, VkResult result) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -619,6 +640,7 @@ int main() {
             TimelineWaits(mode);
             LockedSyncThrough(mode);
             SubmitFailure(mode);
+            FailedConstruction(mode);
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedPoll(mode);
