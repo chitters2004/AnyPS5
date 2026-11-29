@@ -3305,30 +3305,22 @@ std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std:
     });
 }
 
-template <class Word> static void releaseGuestWord(std::uint64_t address, const std::byte* source) {
-    Word word = 0;
-    std::memcpy(&word, source, sizeof(word));
-    std::atomic_ref<Word>(*reinterpret_cast<Word*>(address)).store(word, std::memory_order_release);
-}
-
 static void storeGuestBytes(std::uint64_t address, std::span<const std::byte> source) {
-    const auto size = source.size();
-    if (size >= PageBytes) {
-        std::memcpy(reinterpret_cast<void*>(address), source.data(), size);
+    if (source.size() == sizeof(std::uint64_t) && address % sizeof(std::uint64_t) == 0) {
+        std::uint64_t word = 0;
+        std::memcpy(&word, source.data(), sizeof(word));
+        std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).store(word, std::memory_order_release);
         return;
     }
-    std::size_t at = std::min<std::size_t>(size, (sizeof(std::uint32_t) - address % sizeof(std::uint32_t)) % sizeof(std::uint32_t));
-    std::memcpy(reinterpret_cast<void*>(address), source.data(), at);
-    if (at + sizeof(std::uint32_t) <= size && (address + at) % sizeof(std::uint64_t) != 0) {
-        releaseGuestWord<std::uint32_t>(address + at, source.data() + at);
-        at += sizeof(std::uint32_t);
+    if ((source.size() == sizeof(std::uint32_t) || source.size() == sizeof(std::uint64_t)) && address % sizeof(std::uint32_t) == 0) {
+        for (std::size_t at = 0; at < source.size(); at += sizeof(std::uint32_t)) {
+            std::uint32_t word = 0;
+            std::memcpy(&word, source.data() + at, sizeof(word));
+            std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(address + at)).store(word, std::memory_order_release);
+        }
+        return;
     }
-    for (; at + sizeof(std::uint64_t) <= size; at += sizeof(std::uint64_t)) releaseGuestWord<std::uint64_t>(address + at, source.data() + at);
-    if (at + sizeof(std::uint32_t) <= size) {
-        releaseGuestWord<std::uint32_t>(address + at, source.data() + at);
-        at += sizeof(std::uint32_t);
-    }
-    std::memcpy(reinterpret_cast<void*>(address + at), source.data() + at, size - at);
+    std::memcpy(reinterpret_cast<void*>(address), source.data(), source.size());
 }
 
 static void copyOwnBytes(std::uint64_t address, std::span<const std::byte> source) {
