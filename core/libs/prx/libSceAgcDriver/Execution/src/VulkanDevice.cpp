@@ -272,6 +272,7 @@ const ShaderRecompiler::DiagnosticSink runReportSink{
 
 
 std::uint64_t fillCompletionSyncs = 0;
+std::atomic<std::uint64_t> deviceIdleWaits{0};
 
 void check(VkResult result, const char* operation) {
     if (result == VK_ERROR_DEVICE_LOST) Graphics::ReportDeviceLost();
@@ -3222,6 +3223,7 @@ void VulkanDevice::WaitIdle() {
     std::unique_lock sparseQueueLock(state->sparseQueueMutex, std::defer_lock);
     if (state->sparseQueue != VK_NULL_HANDLE) sparseQueueLock.lock();
     const auto idle = state->DeviceFunction<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(state->device);
+    deviceIdleWaits.fetch_add(1, std::memory_order_relaxed);
     if (failure != nullptr) std::rethrow_exception(failure);
     check(idle, "vkDeviceWaitIdle");
     Graphics::CheckPixelFunctionLds(graphicsContext());
@@ -4841,6 +4843,7 @@ std::uint64_t VulkanDevice::UpscaledPresents() {
 }
 
 std::uint64_t VulkanDevice::FillCompletionSyncCount() { return fillCompletionSyncs; }
+std::uint64_t VulkanDevice::DeviceIdleWaits() { return deviceIdleWaits.load(std::memory_order_relaxed); }
 
 VulkanDevice::PresentStatistics VulkanDevice::PresentCounts() {
     return presentCounters;

@@ -11,19 +11,15 @@
 #endif
 #include <windows.h>
 #endif
-#include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <exception>
 #include <functional>
 #include <iostream>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -117,33 +113,6 @@ void RequireRefused(const std::function<std::string()>& step, const std::string&
     failures.push_back(what + ": ran (" + outcome + ") instead of being refused with the abandoned batch's failure");
 }
 
-std::string WaitIdleBehindQueue(AgcDriver::VulkanDevice& device) {
-    const auto context = device.graphicsContext();
-    std::mutex* queue = context.settleQueue != VK_NULL_HANDLE ? context.settleQueueMutex : context.sparseQueue != VK_NULL_HANDLE ? context.sparseQueueMutex : nullptr;
-    if (queue == nullptr) {
-        device.WaitIdle();
-        return "the wait returned";
-    }
-    std::unique_lock held(*queue);
-    std::atomic<bool> done{false};
-    std::exception_ptr thrown;
-    std::thread waiter([&] {
-        try {
-            device.WaitIdle();
-        } catch (...) {
-            thrown = std::current_exception();
-        }
-        done.store(true, std::memory_order_release);
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    const bool waitedForDevice = !done.load(std::memory_order_acquire);
-    held.unlock();
-    waiter.join();
-    if (!waitedForDevice) failures.push_back("a wait for the device whose batch was abandoned returned without waiting for the device");
-    if (thrown != nullptr) std::rethrow_exception(thrown);
-    return "the wait returned";
-}
-
 std::string Coverage(std::uint32_t covered) {
     return std::to_string(covered) + " of " + std::to_string(Covered) + " pixels passed";
 }
@@ -162,7 +131,12 @@ bool RefusesAfterAbandonedCreation() {
         batch.SubmitAndWait();
         return std::string("a standalone batch was submitted");
     }, "a standalone command batch on the device whose batch was abandoned");
-    RequireRefused([&] { return WaitIdleBehindQueue(*device); }, "a wait for the work of the device whose batch was abandoned");
+    const auto deviceWaits = AgcDriver::VulkanDevice::DeviceIdleWaits();
+    RequireRefused([&] {
+        device->WaitIdle();
+        return std::string("the wait returned");
+    }, "a wait for the work of the device whose batch was abandoned");
+    if (AgcDriver::VulkanDevice::DeviceIdleWaits() != deviceWaits + 1) failures.push_back("a wait for the work of the device whose batch was abandoned did not wait for the device");
     return true;
 }
 
