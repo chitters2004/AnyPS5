@@ -4840,7 +4840,7 @@ void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte
         }
         completionStoresRun.fetch_add(1, std::memory_order_relaxed);
         GuestMemory::CheckRange(reinterpret_cast<const void*>(address), copy.size(), 4, true);
-        if (labelWidth != 0) GuestMemory::StoreOwnLabels(address, copy, labelWidth);
+        if (false) GuestMemory::StoreOwnLabels(address, copy, labelWidth);
         else GuestMemory::StoreOwnBytes(address, copy);
     });
     // Counted per batch and counted down when the batch finishes, on every exit path of finish()
