@@ -286,6 +286,7 @@ struct LiveImages {
 
 std::atomic<void (*)()> publishHookForTest{nullptr};
 std::atomic<void (*)()> flushSelectedHookForTest{nullptr};
+std::atomic<void (*)()> flushWaitHookForTest{nullptr};
 std::atomic<void (*)()> flushingHookForTest{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> pendingHookForTest{nullptr};
 
@@ -5781,6 +5782,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
     std::vector<std::shared_ptr<StorageTexture>> flush;
     std::vector<StorageTexture*> selected;
     std::vector<std::uint64_t> ownNotes;
+    bool othersFlushing = false;
     {
         auto& pending = Pending();
         std::unique_lock lock(pending.mutex);
@@ -5845,6 +5847,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         } catch (const std::bad_alloc&) {
             ownNotes.clear();
         }
+        if (flush.empty()) othersFlushing = std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != except && texture != exempt && texture->overlaps(address, bytes); });
     }
     if (flush.empty()) {
         if (!selected.empty()) {
@@ -5853,10 +5856,9 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
             pending.textures.Release(selected.size());
         }
         if (drawnHold.owns_lock()) drawnHold.unlock();
-        if (WaitForFlushing(address, bytes, except)) {
-            FlushPending(address, bytes, except, reason, scope, published, true, device);
-            return true;
-        }
+        if (const auto hook = flushWaitHookForTest.load(std::memory_order_acquire)) hook();
+        const bool stored = WaitForFlushing(address, bytes, except);
+        if (stored || (othersFlushing && !GuestMemory::GpuMutex().HeldByThisThread())) return FlushPending(address, bytes, except, reason, scope, published, waited || stored, device) || stored;
         // Units shadowed over the range (another image's results retiled into the import's unit
         // shadow, or an earlier flush's) still reach the import as the scope asks.
         const bool units = PublishShadowsOnly(address, bytes, scope, reason, waited);
@@ -5868,7 +5870,9 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         ~Unregister() {
             auto& pending = Pending();
             std::lock_guard lock(pending.mutex);
-            for (const auto& texture : flush) std::erase(pending.flushing, texture.get());
+            for (const auto& texture : flush) {
+                if (const auto found = std::find(pending.flushing.begin(), pending.flushing.end(), texture.get()); found != pending.flushing.end()) pending.flushing.erase(found);
+            }
             ++pending.flushingChanges;
             pending.flushingCount.store(pending.flushing.size(), std::memory_order_release);
             BumpPendingSerial();
@@ -6034,6 +6038,10 @@ void StorageTexture::SetPublishHookForTest(void (*hook)()) {
 
 void StorageTexture::SetFlushSelectedHookForTest(void (*hook)()) {
     flushSelectedHookForTest.store(hook, std::memory_order_release);
+}
+
+void StorageTexture::SetFlushWaitHookForTest(void (*hook)()) {
+    flushWaitHookForTest.store(hook, std::memory_order_release);
 }
 
 namespace {
