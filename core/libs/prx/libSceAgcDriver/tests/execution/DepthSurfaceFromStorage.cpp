@@ -678,6 +678,96 @@ std::vector<std::uint32_t> ReadDepthImage(AgcDriver::VulkanDevice& device, const
     return words;
 }
 
+bool SubmitDiscarded(AgcDriver::VulkanDevice& device) {
+    AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(1u);
+    bool discarded = false;
+    try {
+        device.WaitIdle();
+    } catch (const std::exception& error) {
+        discarded = std::string(error.what()).find("injected failure") != std::string::npos;
+    }
+    AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(0u);
+    return discarded;
+}
+
+void DiscardedBatchCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* seeded, std::uint8_t* synced, std::uint8_t* stored) {
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto bind = [&](const AgcDriver::Graphics::DepthTarget& target) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::DepthSurfaceView(context, target);
+    };
+    const auto discard = [&](const std::string& what, const std::function<void()>& record) {
+        device.WaitIdle();
+        record();
+        if (!SubmitDiscarded(device)) failures.push_back(what + ": the batch was not discarded");
+    };
+    const auto requireDepth = [&](const AgcDriver::Graphics::DepthTarget& target, float depth, const std::string& what) {
+        try {
+            bind(target);
+        } catch (const std::exception& error) {
+            failures.push_back(what + ": the bind again threw: " + error.what());
+            return;
+        }
+        const auto texels = ReadDepthImage(device, target);
+        const auto bits = std::bit_cast<std::uint32_t>(depth);
+        const auto wrong = static_cast<std::size_t>(std::count_if(texels.begin(), texels.end(), [bits](std::uint32_t texel) { return texel != bits; }));
+        if (wrong != 0u) failures.push_back(what + ", read back from the depth image: " + std::to_string(wrong) + " of " + std::to_string(texels.size()) + " texels do not hold the plane's depth " + std::to_string(depth));
+    };
+
+    {
+        const std::string what = "a new mirrored 64x32 D32 depth surface seeded from a plane of 0.25, whose batch failed to submit, bound again";
+        const auto target = Target(Plane(seeded, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle()));
+        device.WaitIdle();
+        AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+        FillPlane(seeded, 0.25f);
+        const auto seeds = AgcDriver::Graphics::DepthSurfaceSeedCount();
+        discard(what, [&] { bind(target); });
+        RequireCount(SeedsSince(seeds), 1, what + ", surfaces seeded before the failed submit");
+        requireDepth(target, 0.25f, what);
+    }
+
+    if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(Address(synced), PlaneBytes)) {
+        skipped.push_back("a mirrored 64x32 D32 depth surface whose sync of a CPU write was discarded: the plane is not write-watched here");
+    } else {
+        const std::string what = "a mirrored 64x32 D32 depth surface whose sync of a CPU write of 0.75 over 0.25 was in a batch that failed to submit, bound again";
+        const auto target = Target(Plane(synced, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle()));
+        FillPlane(synced, 0.25f);
+        requireDepth(target, 0.25f, what + ", first bind");
+        FillPlane(synced, 0.75f);
+        discard(what, [&] { bind(target); });
+        requireDepth(target, 0.75f, what);
+    }
+
+    {
+        const std::string what = "a 192x136 D32 depth surface that wrote 0.25 on the GPU over a 0.75 plane, whose store to the plane was in a batch that failed to submit, stored again";
+        const auto planeBytes = static_cast<std::size_t>(4u * PlaneBytes);
+        device.WaitIdle();
+        AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+        for (std::uint32_t block = 0; block < 4u; ++block) FillPlane(stored + block * PlaneBytes, 0.75f);
+        RequireCount(DepthFastClearHarness::Draw(device, shaders, Plane(stored, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle()), {.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}, PatternExtent, PatternPixels), PatternTexels, what + ", the GPU write");
+        discard(what, [&] {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(stored), planeBytes));
+        });
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(stored), planeBytes));
+        }
+        device.WaitIdle();
+        std::uint32_t unstored = 0;
+        for (std::uint32_t y = 0; y < PatternExtent.height; ++y) {
+            for (std::uint32_t x = 0; x < PatternExtent.width; ++x) {
+                float depth = 0.0f;
+                std::memcpy(&depth, stored + TexelOffset(x, y), sizeof(depth));
+                if (depth != 0.25f) ++unstored;
+            }
+        }
+        if (unstored != 0) failures.push_back(what + ": " + std::to_string(unstored) + " texels of the plane do not hold the GPU's 0.25");
+        device.WaitIdle();
+        AgcDriver::Graphics::ClearDepthSurfaces(context.device);
+    }
+}
+
 void RawDepthBitsCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, std::uint32_t bits, const std::string& what) {
     for (std::size_t offset = 0; offset < PlaneBytes; offset += sizeof(bits)) std::memcpy(plane + offset, &bits, sizeof(bits));
     const auto seeds = AgcDriver::Graphics::DepthSurfaceSeedCount();
@@ -2100,6 +2190,8 @@ int main(int argc, char** argv) {
                 DrawnOwnerDiscardCase(*device, shaders, block.Plane(86), block.Plane(87));
                 DiscardAllocationFailureCase(*device, block.Plane(87));
                 PendingCopySourceCase(*device, block.Plane(37), block.Plane(43), block.Plane(44), block.Plane(45), block.Plane(47));
+            } else if (part == "discard") {
+                DiscardedBatchCase(*device, shaders, block.Plane(0), block.Plane(1), block.Plane(4));
             } else if (part == "staging") {
                 StagingKeepCase(*device, shaders, block.Plane(0));
             } else if (part == "msaa") {

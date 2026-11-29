@@ -3773,6 +3773,7 @@ std::vector<bool> StorageTexture::cpuUploadLayers(const std::vector<bool>& units
 }
 
 void StorageTexture::upload(const std::vector<bool>* layers) try {
+    const bool first = version == 0;
     const bool profile = LookupOutcomes::Profiled();
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     CompletePendingCpuWrites(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
@@ -3834,6 +3835,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) try {
             commands = recorder->Commands();
             timing = recorder->BeginGpuTiming(Recorder::CommandClass::DccClear);
             if (auto self = weak_from_this().lock()) keepStorageTexture(*recorder, std::move(self));
+            forgetUploadOnDiscard(*recorder, first);
             ++Profile().storageRecordedClears;
             Recorder::CountBarriers(Recorder::CommandClass::DccClear, 2);
             if (Recorder::BarrierValidate()) {
@@ -3899,7 +3901,9 @@ void StorageTexture::upload(const std::vector<bool>* layers) try {
                 forgetBorrowed(0, trackedLayers);
                 runs.emplace_back(0, guestBytes);
             }
-            const auto uploadedBytes = uploadWindows(segments, runs, layers == nullptr && version == 0);
+            const auto uploadedBytes = uploadWindows(segments, runs, layers == nullptr && (first || layoutDiscarded));
+            if (auto* recorder = Recorder::Active()) forgetUploadOnDiscard(*recorder, first);
+            if (layers == nullptr) layoutDiscarded = false;
             countStorageUpload(1, uploadedBytes);
             if (layers != nullptr) {
                 partialUploads.fetch_add(1, std::memory_order_relaxed);
@@ -3934,6 +3938,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) try {
             if (linear) recorder->Keep(linear, linear->Size());
             // The image itself must outlive the recorded copy: the cache may evict it right after.
             if (auto self = weak_from_this().lock()) keepStorageTexture(*recorder, std::move(self));
+            forgetUploadOnDiscard(*recorder, first);
             // The detile reads the tiled bytes from the import when the batch runs.
             recorder->NotePendingRead(descriptor.baseAddress, static_cast<std::size_t>(guestBytes), Recorder::ReadKind::StorageUpload);
             Recorder::CountBarriers(Recorder::CommandClass::StorageUpload, direct ? 2 : 3);
@@ -4078,6 +4083,41 @@ void StorageTexture::forgetUpload() noexcept {
     }
     refreshGeneration();
     provedEpoch.store(0, std::memory_order_relaxed);
+}
+
+void StorageTexture::forgetUploadOnDiscard(Recorder& recorder, bool first) {
+    recorder.OnDiscard([weak = weak_from_this(), first] {
+        const auto texture = weak.lock();
+        if (texture == nullptr) return;
+        texture->forgetUpload();
+        if (first) texture->layoutDiscarded = true;
+    });
+}
+
+void StorageTexture::ForgetDiscardedResults(const std::vector<bool>& units) {
+    ++discardedResults;
+    for (std::uint32_t unit = 0; unit < trackedLayers && unit < units.size(); ++unit) {
+        if (!units[unit]) continue;
+        layerPending[unit] = false;
+        layerGeneration[unit] = 0;
+        layerOriginal[unit] = false;
+        cancelStoredSave(unit);
+    }
+    refreshGeneration();
+    provedEpoch.store(0, std::memory_order_relaxed);
+    reconcilePending();
+}
+
+void StorageTexture::restoreDiscardedStore(const std::vector<bool>& layers, const std::vector<std::uint64_t>& generations) {
+    for (std::uint32_t layer = 0; layer < trackedLayers && layer < layers.size(); ++layer) {
+        if (!layers[layer]) continue;
+        layerPending[layer] = true;
+        layerGeneration[layer] = std::min(layerGeneration[layer], generations[layer]);
+        cancelStoredSave(layer);
+    }
+    refreshGeneration();
+    provedEpoch.store(0, std::memory_order_relaxed);
+    reconcilePending();
 }
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> StorageTexture::unitRuns(const std::vector<bool>& units) const {
@@ -8816,6 +8856,16 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
         advanceAdjacent(adjacent, now, firstBlock, lastBlock);
         if (!shadowed.empty()) markShadowed(now);
     };
+    const auto restoreOnDiscard = [&] {
+        auto* recorder = Recorder::Active();
+        if (recorder == nullptr) return;
+        std::vector<bool> stored(trackedLayers, false);
+        for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) stored[layer] = layers[layer] && !skippedLayer[layer];
+        recorder->OnDiscard([weak = weak_from_this(), stored = std::move(stored), generations = std::vector<std::uint64_t>(layerGeneration.begin(), layerGeneration.end()), mark = discardedResults] {
+            const auto texture = weak.lock();
+            if (texture != nullptr && texture->discardedResults == mark) texture->restoreDiscardedStore(stored, generations);
+        });
+    };
     if (stores.empty()) {
         // Every selected block was written by the CPU since the layer's generation: nothing to
         // store, the keys stay as they are, and the image is stale there (re-uploaded at its next
@@ -8843,6 +8893,7 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
             if (!IsDccClear(filledKeys) && uploadedKeys != DccKeys::Uncompressed && !keysReplacedByClear()) MarkDccUncompressed(context, descriptor.dccAddress, guestBytes, DccKeyCount(descriptor, guestBytes));
             uploadedKeys = DccKeys::Uncompressed;
             for (const auto& [from, to] : keep) GuestMemory::MarkWritten(from, static_cast<std::size_t>(to - from));
+            restoreOnDiscard();
             settle(true);
             commitStoredSave(saveUnits);
             ++Profile().storageDirectWriteBacks;
@@ -8861,6 +8912,7 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
                 else stamps.emplace_back(from, to);
             }
             for (const auto& [from, to] : stamps) GuestMemory::MarkWritten(from, static_cast<std::size_t>(to - from));
+            restoreOnDiscard();
             settle(true);
             commitStoredSave(saveUnits);
             ++Profile().storageDirectWriteBacks;
@@ -9020,6 +9072,7 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
         // The walk covers this surface's pages only: an adjacent image's later CPU write is stamped
         // newer than this value when its own range is collected. No CPU wrote the pages here
         // (MarkWritten made the only stamps), so the memoized collect is exact.
+        restoreOnDiscard();
         settle(true);
         commitStoredSave(saveUnits);
         ++Profile().storageDirectWriteBacks;

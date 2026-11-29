@@ -1078,6 +1078,7 @@ public:
     }
 
     ~DepthSurface() {
+        *discardHandle = nullptr;
         if (sampling.overwriteStencil) pendingOverwriteProofs().fetch_sub(1u, std::memory_order_acq_rel);
         release();
     }
@@ -1571,6 +1572,26 @@ public:
         return GuestMemory::WrittenSince(target.stencilAddress, static_cast<std::size_t>(stencilBytes()), stencilMemory);
     }
 
+    template <typename Undo>
+    void UndoOnDiscard(Recorder* recorder, Undo undo) {
+        if (recorder == nullptr) return;
+        recorder->OnDiscard([handle = discardHandle, undo = std::move(undo)] {
+            if (*handle != nullptr) undo(**handle);
+        });
+    }
+
+    void RestoreStale(const std::vector<bool>& units) {
+        if (units.size() != staleUnits.size()) return;
+        bool restored = false;
+        for (std::size_t unit = 0; unit < units.size(); ++unit) {
+            if (!units[unit] || staleUnits[unit]) continue;
+            staleUnits[unit] = true;
+            ++staleCount;
+            restored = true;
+        }
+        if (restored) noteStalePlane(target.address, target.address + MirrorBytes());
+    }
+
     void NoteMemory() {
         depthMemory = GuestMemory::CollectWrites(target.address, static_cast<std::size_t>(depthBytes()));
         stencilMemory = target.stencilAddress != 0 ? GuestMemory::CollectWrites(target.stencilAddress, static_cast<std::size_t>(stencilBytes())) : 0;
@@ -1743,6 +1764,10 @@ public:
         if (stencilTaken.lock() == storage && stencilTakenVersion == storage->Version()) return;
         storage->Refresh();
         copyPlane(stencilPlane, storage, true, false, Recorder::Active() == nullptr);
+        UndoOnDiscard(Recorder::Active(), [](DepthSurface& surface) {
+            surface.stencilTaken.reset();
+            surface.stencilWritesSeen = 0;
+        });
         stencilTaken = storage;
         stencilTakenVersion = storage->Version();
         written = ++depthWrites;
@@ -1771,6 +1796,7 @@ public:
             recorder->Keep(owned);
             if (depthPlane.staging != nullptr) recorder->Keep(depthPlane.staging);
         }
+        UndoOnDiscard(recorder, [](DepthSurface& surface) { surface.takeDiscarded = true; });
         VkBufferImageCopy depthRegion{0, 0, 0, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, {0, 0, 0}, {target.extent.width, target.extent.height, 1}};
         VkBufferImageCopy colorRegion = depthRegion;
         colorRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1878,6 +1904,7 @@ public:
             }
             context.detiler->BeginBatch();
         }
+        UndoOnDiscard(recorder, [](DepthSurface& surface) { surface.takeDiscarded = true; });
         unitGeneration.assign(unitGeneration.size(), baseline);
         depthSurfaceSeeds.fetch_add(1, std::memory_order_relaxed);
         if (uniform) {
@@ -2096,6 +2123,10 @@ public:
             return;
         }
         StorageTexture::NoteRefreshWork();
+        auto* recorder = Recorder::Active();
+        auto stamps = recorder != nullptr ? unitGeneration : std::vector<std::uint64_t>{};
+        auto stale = recorder != nullptr ? staleUnits : std::vector<bool>{};
+        const auto fill = depthFill;
         if (clearing) {
             ClearStale();
             ForgetClear(VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -2128,6 +2159,19 @@ public:
             ClearStale();
             copyPlane(mirrorPlane, mirror, false, false, true);
         }
+        UndoOnDiscard(recorder, [changed, stamps = std::move(stamps), stale = std::move(stale), clearing, fill](DepthSurface& surface) {
+            if (surface.unitGeneration.size() != stamps.size()) return;
+            std::vector<bool> unchanged(stale.size(), false);
+            for (std::size_t unit = 0; unit < stamps.size(); ++unit) {
+                if (changed[unit]) surface.unitGeneration[unit] = std::min(surface.unitGeneration[unit], stamps[unit]);
+                else if (unit < stale.size()) unchanged[unit] = stale[unit];
+            }
+            surface.RestoreStale(unchanged);
+            if (clearing && (surface.pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) == 0u) {
+                surface.pendingClear |= VK_IMAGE_ASPECT_DEPTH_BIT;
+                surface.depthFill = fill;
+            }
+        });
         unitGeneration.assign(unitGeneration.size(), generation);
         written = ++depthWrites;
     }
@@ -2169,6 +2213,7 @@ public:
             }
         }
         copyPlane(stencilMirror, stencilMirror.storage, true, false, true);
+        UndoOnDiscard(Recorder::Active(), [stamp = stencilGeneration](DepthSurface& surface) { surface.stencilGeneration = std::min(surface.stencilGeneration, stamp); });
         stencilGeneration = generation;
         written = ++depthWrites;
     }
@@ -2206,6 +2251,8 @@ public:
     std::vector<TrackedRange> trackedRanges;
     std::uint64_t unitBytes = 0;
     bool syncing = false;
+    bool takeDiscarded = false;
+    std::shared_ptr<DepthSurface*> discardHandle = std::make_shared<DepthSurface*>(this);
     std::uint64_t scannedEpoch = 0;
     mutable std::uint64_t mirrorBytes = 0;
     mutable std::uint64_t stencilMirrorBytes = 0;
@@ -4539,6 +4586,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         if (!created) surface->NoteHtileClear(VK_IMAGE_ASPECT_DEPTH_BIT);
     }
     if (!created) surface->NoteHtileClear(htileCleared);
+    if (std::exchange(surface->takeDiscarded, false)) surface->TakeStorage(mirrorable(target) ? std::optional(mirrorResource(target)) : std::nullopt);
     if (mirrorable(target)) surface->SyncFromMemory(mirrorResource(target));
     if (surface->StencilMirrorable()) surface->SyncStencilFromMemory(stencilResource(target));
     surface->TakeStencilStorage();
@@ -4701,6 +4749,10 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint6
                 auto units = scope == DepthPlaneScope::Whole ? surface->staleUnits : surface->StaleUnitsIn(planeBytes, address, end);
                 if (anyUnit(units)) {
                     auto mirror = surface->StoreDepthPlane(resource, units);
+                    surface->UndoOnDiscard(Recorder::Active(), [units, stored = std::weak_ptr<StorageTexture>(mirror)](DepthSurface& discarded) {
+                        if (const auto storage = stored.lock()) storage->ForgetDiscardedResults(units);
+                        discarded.RestoreStale(units);
+                    });
                     surface->ClearStale(units);
                     const auto hull = surface->UnitHull(units, planeBytes);
                     ranges.emplace_back(hull.first, hull.second - hull.first);

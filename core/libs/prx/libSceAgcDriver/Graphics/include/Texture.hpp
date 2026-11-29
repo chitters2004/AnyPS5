@@ -343,6 +343,7 @@ public:
     void MarkDirty();
     void MarkWholeWritten();
     void MarkUnitsWritten(const std::vector<bool>& units);
+    void ForgetDiscardedResults(const std::vector<bool>& units);
     std::vector<VkRect2D> UnitRects(const std::vector<bool>& units) const;
     bool BlockUnits() const { return blockUnits; }
     std::uint32_t TrackedUnits() const { return trackedLayers; }
@@ -661,6 +662,8 @@ private:
     std::vector<VkBufferImageCopy> CopyRegions(const std::vector<bool>* layers = nullptr) const;
     void upload(const std::vector<bool>* layers = nullptr);
     void forgetUpload() noexcept;
+    void forgetUploadOnDiscard(Recorder& recorder, bool first);
+    void restoreDiscardedStore(const std::vector<bool>& layers, const std::vector<std::uint64_t>& generations);
     void clearImage(VkCommandBuffer commands, VkClearColorValue value, const VkImageSubresourceRange& range);
     std::vector<bool> cpuUploadLayers(const std::vector<bool>& units) const;
     void captureGuestBytes(const std::vector<bool>* layers, bool keepWritten = false);
@@ -1027,6 +1030,8 @@ private:
     std::uint64_t writtenFlip = 0;
     std::atomic<bool> writtenOccasionally{false};
     std::uint64_t version = 0;
+    bool layoutDiscarded = false;
+    std::uint64_t discardedResults = 0;
     std::uint64_t writes = 0;
     std::uint64_t zeroForgetMarks = 0;
     std::uint64_t zeroForgetBegin = 0;
