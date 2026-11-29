@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -67,6 +68,8 @@ struct MockDevice {
     VkResult waitResult = VK_SUCCESS;
     VkResult pollResult = VK_SUCCESS;
     VkResult idleResult = VK_SUCCESS;
+    std::string_view missingProc;
+    std::function<void()> onEndCommands;
 };
 
 MockDevice mock;
@@ -194,6 +197,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockBeginCommandBuffer(VkCommandBuffer, const VkC
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mockEndCommandBuffer(VkCommandBuffer) {
+    if (mock.onEndCommands) mock.onEndCommands();
     return VK_SUCCESS;
 }
 
@@ -257,6 +261,7 @@ PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
         {"vkCmdPushConstants", reinterpret_cast<PFN_vkVoidFunction>(mockCmdPushConstants)},
         {"vkCmdDispatch", reinterpret_cast<PFN_vkVoidFunction>(mockCmdDispatch)},
     };
+    if (!mock.missingProc.empty() && mock.missingProc == name) return nullptr;
     const auto it = table.find(name);
     return it == table.end() ? nullptr : it->second;
 }
@@ -483,6 +488,54 @@ void SubmitFailure(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void FailedSubmitSync(Mode mode) {
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        recorder->NotePendingWrite(Address(1), Length);
+        mock.submitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        bool failed = false;
+        try {
+            recorder->Sync();
+        } catch (const std::exception& error) {
+            failed = std::string_view(error.what()).find("vkQueueSubmit recorder") != std::string_view::npos;
+        }
+        mock.submitResult = VK_SUCCESS;
+        Expect(mode, failed, "a sync whose submit failed did not report the failure");
+        Expect(mode, recorder->Idle() && Settled(*recorder, 0), "a sync whose submit failed did not finish the batch submitted before it");
+    }
+    ExpectNoLeaks(mode);
+}
+
+void FailedSubmitAndWait(Mode mode) {
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        recorder->NotePendingWrite(Address(1), Length);
+        mock.submitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        mock.waitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        mock.idleResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        std::string reported;
+        try {
+            recorder->Sync();
+        } catch (const std::exception& error) {
+            reported = error.what();
+        }
+        mock.submitResult = VK_SUCCESS;
+        mock.waitResult = VK_SUCCESS;
+        mock.idleResult = VK_SUCCESS;
+        Expect(mode, reported.find("vkQueueSubmit recorder") != std::string::npos, "a sync whose submit and wait both failed reported '" + reported + "', not the submit's failure");
+        Expect(mode, recorder->InFlightBatches() == 1 && !Settled(*recorder, 0), "a sync whose submit and wait both failed did not keep the batch no wait proved complete");
+        recorder->Sync();
+        Expect(mode, recorder->Idle() && Settled(*recorder, 0), "a sync after the failed submit and wait left the batch in flight");
+    }
+    ExpectNoLeaks(mode);
+}
+
 void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -524,6 +577,30 @@ void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
     ExpectNoLeaks(mode);
 }
 
+void SubmitRace(Mode mode) {
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        recorder->NotePendingWrite(Address(0), Length);
+        const auto submits = mock.submits;
+        mock.onEndCommands = [&recorder] {
+            std::thread reporter([&recorder] { recorder->ReportFailure(std::make_exception_ptr(std::runtime_error("injected driver failure"))); });
+            reporter.join();
+        };
+        std::string refusal;
+        try {
+            recorder->Submit();
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        mock.onEndCommands = nullptr;
+        Expect(mode, refusal == "injected driver failure", "a submit raced by a driver failure threw '" + refusal + "' instead of the failure");
+        Expect(mode, mock.submits == submits && !recorder->Recording(), "a submit raced by a driver failure reported from another thread reached the queue");
+    }
+    ExpectNoLeaks(mode);
+}
+
 void FailedPoll(Mode mode) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -538,6 +615,28 @@ void FailedPoll(Mode mode) {
         mock.pollResult = VK_SUCCESS;
         Expect(mode, Settled(*recorder, 1) && recorder->Reap() && recorder->Idle(), "the batches were not retired once their completion could be read");
     }
+    ExpectNoLeaks(mode);
+}
+
+void FailedConstruction() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::uint64_t next = 0;
+    {
+        const auto probe = Make(mode);
+        next = probe->Id() + 1;
+    }
+    mock.missingProc = "vkGetSemaphoreCounterValueKHR";
+    bool thrown = false;
+    try {
+        Recorder failed(mockContext(), true);
+    } catch (const std::runtime_error&) {
+        thrown = true;
+    }
+    mock.missingProc = {};
+    Expect(mode, thrown, "a recorder missing a timeline function was constructed");
+    Expect(mode, !Recorder::Alive(next), "a recorder whose construction failed stayed registered");
     ExpectNoLeaks(mode);
 }
 
@@ -636,11 +735,15 @@ int main() {
             TimelineWaits(mode);
             LockedSyncThrough(mode);
             SubmitFailure(mode);
+            FailedSubmitSync(mode);
+            FailedSubmitAndWait(mode);
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY);
+            SubmitRace(mode);
             FailedPoll(mode);
         }
+        FailedConstruction();
         TimelineCreationFails();
         WalksAgree();
     } catch (const std::exception& error) {
