@@ -83,7 +83,7 @@ void PublishByCompletion(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
         auto* const recorder = Recorder::Active();
         Require(recorder != nullptr, "the Vulkan recorder is not active");
         const std::array<std::uint32_t, 3> words{1, 1, 1};
-        recorder->AfterCompletions(label, std::as_bytes(std::span(words)), 11, 0, false);
+        recorder->AfterCompletions(label, std::as_bytes(std::span(words)), sizeof(std::uint32_t), 11, 0, false);
         Require(recorder->CompletionLabelIn(label, sizeof(words)), "the completion label is not pending");
         device.WaitIdle();
     });
