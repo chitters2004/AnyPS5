@@ -1010,6 +1010,24 @@ struct Replay {
         std::vector<StagedWord> controls;
         std::vector<StagedWord> releases;
         std::vector<std::size_t> candidates;
+        const auto heldOverlaps = [&](std::uint64_t address, std::size_t length) { return std::ranges::any_of(held, [&](const auto& wait) { return address < wait.address + wait.bytes && wait.address < address + length; }); };
+        std::vector<StagedWord> spanning;
+        for (std::size_t slot = 0; slot < count; ++slot) {
+            const auto& wait = awaited[slot];
+            if (rewindWait(wait) || wait.address % 4 != 0) continue;
+            const auto width = labelWidth(wait.address, wait.bytes);
+            for (std::uint64_t word = wait.address; word < wait.address + wait.bytes; word += width) {
+                const auto split = std::ranges::any_of(found->second, [&](const auto* chunk) {
+                    return !skipped.Overlaps(*chunk) && chunk->address < word + width && word < chunk->address + chunk->bytes && (chunk->address > word || word + width > chunk->address + chunk->bytes);
+                });
+                if (!split || std::ranges::any_of(spanning, [&](const auto& other) { return other.address < word + width && word < other.address + other.value.size(); })) continue;
+                const auto current = load(word, width);
+                spanning.push_back({word, std::vector<std::byte>(width)});
+                std::memcpy(spanning.back().value.data(), &current, width);
+            }
+        }
+        std::ranges::sort(spanning, {}, &StagedWord::address);
+        const auto spanningAt = [&](std::uint64_t address) { return std::ranges::any_of(spanning, [&](const auto& word) { return word.address <= address && address < word.address + word.value.size(); }); };
         for (const auto* chunk : found->second) {
             if (skipped.Overlaps(*chunk)) continue;
             const auto size = static_cast<std::size_t>(chunk->bytes);
@@ -1040,12 +1058,27 @@ struct Replay {
                 const auto offset = static_cast<std::size_t>(wait.address - chunk->address);
                 staged.push_back({wait.address, {bytes.begin() + static_cast<std::ptrdiff_t>(offset), bytes.begin() + static_cast<std::ptrdiff_t>(offset + wait.bytes)}});
             }
+            const auto copyDelta = [&](std::size_t begin, std::size_t end) {
+                for (auto& word : spanning) {
+                    const auto low = std::max(word.address, chunk->address + begin);
+                    const auto high = std::min(word.address + word.value.size(), chunk->address + end);
+                    if (low >= high) continue;
+                    const auto offset = static_cast<std::size_t>(low - chunk->address);
+                    std::memcpy(target + begin, bytes.data() + begin, offset - begin);
+                    std::memcpy(word.value.data() + (low - word.address), bytes.data() + offset, static_cast<std::size_t>(high - low));
+                    begin = static_cast<std::size_t>(high - chunk->address);
+                }
+                std::memcpy(target + begin, bytes.data() + begin, end - begin);
+            };
             std::size_t from = 0;
             std::uint64_t qwordEnd = 0;
-            const auto heldOverlaps = [&](std::uint64_t address, std::size_t length) { return std::ranges::any_of(held, [&](const auto& wait) { return address < wait.address + wait.bytes && wait.address < address + length; }); };
             for (const auto at : candidates) {
                 const auto address = chunk->address + at;
                 if (address < qwordEnd) {
+                    ++keptWords;
+                    continue;
+                }
+                if (spanningAt(address)) {
                     ++keptWords;
                     continue;
                 }
@@ -1059,12 +1092,13 @@ struct Replay {
                     if (!again || (value & AgcDriver::Pm4::RewindValid) == 0 || std::ranges::binary_search(polled, address)) (std::ranges::binary_search(parked, address) ? releases : controls).push_back({address, {bytes.begin() + static_cast<std::ptrdiff_t>(at), bytes.begin() + static_cast<std::ptrdiff_t>(at + sizeof(std::uint32_t))}});
                     ++keptWords;
                 }
-                std::memcpy(target + from, bytes.data() + from, at - from);
+                copyDelta(from, at);
                 from = static_cast<std::size_t>(std::max(address + sizeof(std::uint32_t), qwordEnd) - chunk->address);
             }
-            std::memcpy(target + from, bytes.data() + from, size - from);
+            copyDelta(from, size);
             deltaBytes += chunk->bytes;
         }
+        for (auto& word : spanning) (heldOverlaps(word.address, word.value.size()) ? staged : controls).push_back(std::move(word));
         for (const auto* words : {&controls, &releases}) {
             for (const auto& word : *words) AgcDriver::GuestMemory::StoreLabelWords(word.address, word.value, word.value.size());
         }
