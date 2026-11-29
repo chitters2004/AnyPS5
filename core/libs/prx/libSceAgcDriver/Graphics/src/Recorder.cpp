@@ -5331,7 +5331,7 @@ void Recorder::Sync() {
         try {
             finish(true, source);
         } catch (...) {
-            if (!failed.load(std::memory_order_acquire)) throw;
+            if (first == nullptr && !failed.load(std::memory_order_acquire)) throw;
             if (inFlight.size() == pending) break;
         }
     }
