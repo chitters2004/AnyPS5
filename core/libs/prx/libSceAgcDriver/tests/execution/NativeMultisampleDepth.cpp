@@ -1782,7 +1782,15 @@ void CheckDepthTarget(Context context, VkFormat format, std::uint32_t fragments,
     struct Cleanup {
         Recorder& recorder;
         Context context;
-        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+        ~Cleanup() {
+            try {
+                recorder.Sync();
+            } catch (...) {
+                if (recorder.Failure() == nullptr) std::terminate();
+            }
+            ClearCachedTextures(context.device);
+            ClearDepthSurfaces(context.device);
+        }
     } cleanup{recorder, context};
     if (!one) {
         metadata.Data()[metadataBytes - 1u] = std::byte{0x7f};
@@ -2160,7 +2168,15 @@ void CheckUnwrittenGuestAccess(Context context, VkFormat format, std::uint32_t f
     struct Cleanup {
         Recorder& recorder;
         Context context;
-        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+        ~Cleanup() {
+            try {
+                recorder.Sync();
+            } catch (...) {
+                if (recorder.Failure() == nullptr) std::terminate();
+            }
+            ClearCachedTextures(context.device);
+            ClearDepthSurfaces(context.device);
+        }
     } cleanup{recorder, context};
     const auto resident = [&] { return HasResidentDepthGuards_nid_no_patch() && DepthSurfaceAt(target.address); };
     auto view = DepthSurfaceView(context, target);
@@ -2232,7 +2248,15 @@ void CheckBufferWrite(Context context, VkFormat format, std::uint32_t fragments,
     struct Cleanup {
         Recorder& recorder;
         Context context;
-        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+        ~Cleanup() {
+            try {
+                recorder.Sync();
+            } catch (...) {
+                if (recorder.Failure() == nullptr) std::terminate();
+            }
+            ClearCachedTextures(context.device);
+            ClearDepthSurfaces(context.device);
+        }
     } cleanup{recorder, context};
     const auto resident = [&] { return HasResidentDepthGuards_nid_no_patch() && DepthSurfaceAt(target.address); };
     const auto upload = [&](std::uint64_t address, std::size_t length) {
@@ -2281,7 +2305,15 @@ void CheckHtileRouting(Context context, VkFormat format, std::uint32_t fragments
     struct Cleanup {
         Recorder& recorder;
         Context context;
-        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+        ~Cleanup() {
+            try {
+                recorder.Sync();
+            } catch (...) {
+                if (recorder.Failure() == nullptr) std::terminate();
+            }
+            ClearCachedTextures(context.device);
+            ClearDepthSurfaces(context.device);
+        }
     } cleanup{recorder, context};
     const auto view = DepthSurfaceView(context, target);
     Require(HasResidentDepthGuards_nid_no_patch(), "the native depth owner installed no guest guard");
@@ -2321,7 +2353,15 @@ void CheckStencilTarget(Context context, std::uint32_t fragments, bool one, bool
     struct Cleanup {
         Recorder& recorder;
         Context context;
-        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+        ~Cleanup() {
+            try {
+                recorder.Sync();
+            } catch (...) {
+                if (recorder.Failure() == nullptr) std::terminate();
+            }
+            ClearCachedTextures(context.device);
+            ClearDepthSurfaces(context.device);
+        }
     } cleanup{recorder, context};
     const auto view = DepthSurfaceView(context, target);
     NoteDepthSurfaceWrite(context, target);
@@ -2429,7 +2469,15 @@ void CheckSeparateStencilTarget(Context context, std::uint32_t fragments, bool o
     struct Cleanup {
         Recorder& recorder;
         Context context;
-        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+        ~Cleanup() {
+            try {
+                recorder.Sync();
+            } catch (...) {
+                if (recorder.Failure() == nullptr) std::terminate();
+            }
+            ClearCachedTextures(context.device);
+            ClearDepthSurfaces(context.device);
+        }
     } cleanup{recorder, context};
     std::optional<PublicationHookScope> storeDuringImport;
     if (fault == PlaneFault::StencilSameValueStore || fault == PlaneFault::StencilOtherValueStore) {
@@ -2564,7 +2612,15 @@ void CheckGhostSequence(Context context, std::uint32_t fragments, GhostFill path
     struct Cleanup {
         Recorder& recorder;
         Context context;
-        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+        ~Cleanup() {
+            try {
+                recorder.Sync();
+            } catch (...) {
+                if (recorder.Failure() == nullptr) std::terminate();
+            }
+            ClearCachedTextures(context.device);
+            ClearDepthSurfaces(context.device);
+        }
     } cleanup{recorder, context};
     const auto view = DepthSurfaceView(context, target);
     for (const auto& range : {std::pair{target.htileAddress, metadataBytes}, std::pair{target.stencilAddress, stencilBytes}}) {
@@ -2750,7 +2806,15 @@ void CheckStencilView(Context context, std::uint32_t fragments) {
     struct Cleanup {
         Recorder& recorder;
         Context context;
-        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+        ~Cleanup() {
+            try {
+                recorder.Sync();
+            } catch (...) {
+                if (recorder.Failure() == nullptr) std::terminate();
+            }
+            ClearCachedTextures(context.device);
+            ClearDepthSurfaces(context.device);
+        }
     } cleanup{recorder, context};
     const auto view = DepthSurfaceView(context, target);
     const auto depthWords = DepthSampleWords(target);
@@ -2998,7 +3062,15 @@ void CheckExpandGate(Context context, std::uint32_t fragments, bool stencilPlane
     struct Cleanup {
         Recorder& recorder;
         Context context;
-        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+        ~Cleanup() {
+            try {
+                recorder.Sync();
+            } catch (...) {
+                if (recorder.Failure() == nullptr) std::terminate();
+            }
+            ClearCachedTextures(context.device);
+            ClearDepthSurfaces(context.device);
+        }
     } cleanup{recorder, context};
     const auto view = DepthSurfaceView(context, target);
     const auto words = DepthSampleWords(target);
@@ -3092,7 +3164,15 @@ void CheckStencilInHtileExpandGate(Context context, std::uint32_t fragments) {
     struct Cleanup {
         Recorder& recorder;
         Context context;
-        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+        ~Cleanup() {
+            try {
+                recorder.Sync();
+            } catch (...) {
+                if (recorder.Failure() == nullptr) std::terminate();
+            }
+            ClearCachedTextures(context.device);
+            ClearDepthSurfaces(context.device);
+        }
     } cleanup{recorder, context};
     DepthSurfaceView(context, target);
     Require(CachedSampledTexture(context, DepthSampleWords(target)) != nullptr, "native depth with the stencil in HTILE for the stencil expand gate was not imported");
@@ -3281,7 +3361,15 @@ void CheckClearSupersedesPlaneWrites(Context context, std::uint32_t fragments, b
     struct Cleanup {
         Recorder& recorder;
         Context context;
-        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+        ~Cleanup() {
+            try {
+                recorder.Sync();
+            } catch (...) {
+                if (recorder.Failure() == nullptr) std::terminate();
+            }
+            ClearCachedTextures(context.device);
+            ClearDepthSurfaces(context.device);
+        }
     } cleanup{recorder, context};
     DepthSurfaceView(context, target);
     const auto words = DepthSampleWords(target);
@@ -3313,7 +3401,15 @@ void CheckInitialOwner(Context context, VkFormat format, std::uint32_t samples, 
     struct Cleanup {
         Recorder& recorder;
         Context context;
-        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+        ~Cleanup() {
+            try {
+                recorder.Sync();
+            } catch (...) {
+                if (recorder.Failure() == nullptr) std::terminate();
+            }
+            ClearCachedTextures(context.device);
+            ClearDepthSurfaces(context.device);
+        }
     } cleanup{recorder, context};
     auto owner = target;
     owner.samples = 1u;
@@ -5473,7 +5569,15 @@ void CheckElidedFillOverArmedClear(Context context, std::uint32_t samples) {
     struct Cleanup {
         Recorder& recorder;
         Context context;
-        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+        ~Cleanup() {
+            try {
+                recorder.Sync();
+            } catch (...) {
+                if (recorder.Failure() == nullptr) std::terminate();
+            }
+            ClearCachedTextures(context.device);
+            ClearDepthSurfaces(context.device);
+        }
     } cleanup{recorder, context};
     const auto words = DepthSampleWords(target);
     Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the elided fill over an armed clear fixture has no attachment view");
