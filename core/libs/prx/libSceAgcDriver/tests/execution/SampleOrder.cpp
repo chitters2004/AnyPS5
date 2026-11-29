@@ -1556,6 +1556,7 @@ struct FailedDrawDevice {
     std::vector<Pass> setup;
 
     void Open() {
+        context = Context{};
         device.reset();
         device = OpenVulkanTestDevice();
         Require(device != nullptr, "a new device did not open after a draw abandoned its batch");
