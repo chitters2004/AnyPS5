@@ -3305,7 +3305,22 @@ std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std:
     });
 }
 
+struct LabelStoreCount {
+    std::atomic<std::int64_t> ops{0};
+    std::atomic<std::int64_t> words{0};
+    std::atomic<std::int64_t> bytes{0};
+    std::atomic<std::int64_t> pages{0};
+    ~LabelStoreCount() {
+        if (std::getenv("APS5_COUNT_LABEL_STORES") != nullptr) std::fprintf(stderr, "[label-store-count] tracked_ops=%lld tracked_words=%lld tracked_bytes=%lld tracked_page_ops=%lld\n", static_cast<long long>(ops.load()), static_cast<long long>(words.load()), static_cast<long long>(bytes.load()), static_cast<long long>(pages.load()));
+    }
+};
+static LabelStoreCount labelStoreCount;
+
 static void storeLabelWords(std::uint64_t address, std::span<const std::byte> source, std::size_t width) {
+    labelStoreCount.ops.fetch_add(1, std::memory_order_relaxed);
+    labelStoreCount.words.fetch_add(static_cast<std::int64_t>(source.size() / width), std::memory_order_relaxed);
+    labelStoreCount.bytes.fetch_add(static_cast<std::int64_t>(source.size()), std::memory_order_relaxed);
+    labelStoreCount.pages.fetch_add(static_cast<std::int64_t>((address + source.size() - 1) / 4096 - address / 4096 + 1), std::memory_order_relaxed);
     for (std::size_t at = 0; at < source.size(); at += width) {
         if (width == sizeof(std::uint64_t)) {
             std::uint64_t word = 0;
@@ -3322,6 +3337,10 @@ static void storeLabelWords(std::uint64_t address, std::span<const std::byte> so
 void StoreLabelWords(std::uint64_t address, std::span<const std::byte> source, std::size_t width) {
     RequireLabels(address, source.size(), width);
     storeLabelWords(address, source, width);
+    labelStoreCount.ops.fetch_sub(1, std::memory_order_relaxed);
+    labelStoreCount.words.fetch_sub(static_cast<std::int64_t>(source.size() / width), std::memory_order_relaxed);
+    labelStoreCount.bytes.fetch_sub(static_cast<std::int64_t>(source.size()), std::memory_order_relaxed);
+    labelStoreCount.pages.fetch_sub(static_cast<std::int64_t>((address + source.size() - 1) / 4096 - address / 4096 + 1), std::memory_order_relaxed);
 }
 
 static void storeGuestBytes(std::uint64_t address, std::span<const std::byte> source) {
