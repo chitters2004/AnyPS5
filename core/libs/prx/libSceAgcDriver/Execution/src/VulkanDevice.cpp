@@ -1258,6 +1258,8 @@ struct VulkanDevice::State {
                     recorder->Sync();
                 } catch (const std::exception& error) {
                     std::fprintf(stderr, "[gpu] unit shadow teardown: %s\n", error.what());
+                } catch (...) {
+                    std::fprintf(stderr, "[gpu] unit shadow teardown: a non-standard exception\n");
                 }
             }
             Graphics::DestroyShadows(device);
@@ -3193,13 +3195,21 @@ void VulkanDevice::PrepareForReplacement() {
 
 void VulkanDevice::WaitIdle() {
     APS5_LOG_CHARS_OUT_DEBUG("VulkanDevice::WaitIdle begin");
-    static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("wait idle"));
-    RetirePresents(0);
+    std::exception_ptr failure;
+    const auto attempt = [&failure](auto&& step) {
+        try {
+            step();
+        } catch (...) {
+            if (failure == nullptr) failure = std::current_exception();
+        }
+    };
+    attempt([] { static_cast<void>(Graphics::StorageTexture::StoreDrawnLinear("wait idle")); });
+    attempt([this] { RetirePresents(0); });
     if (state->recorder) {
         // Announced with this call's return address: the [recorder] site table then names the
         // driver site that drains (suspend point, label fallback, fill fallback, device replacement).
         if (!state->recorder->Idle()) Graphics::Recorder::CountSync(0, __builtin_return_address(0));
-        state->recorder->Sync();
+        attempt([this] { state->recorder->Sync(); });
     }
     std::unique_lock presentQueueLock(state->presentQueueMutex, std::defer_lock);
     if (state->presentQueue != VK_NULL_HANDLE) presentQueueLock.lock();
@@ -3207,7 +3217,9 @@ void VulkanDevice::WaitIdle() {
     if (state->settleQueue != VK_NULL_HANDLE) settleQueueLock.lock();
     std::unique_lock sparseQueueLock(state->sparseQueueMutex, std::defer_lock);
     if (state->sparseQueue != VK_NULL_HANDLE) sparseQueueLock.lock();
-    check(state->DeviceFunction<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(state->device), "vkDeviceWaitIdle");
+    const auto idle = state->DeviceFunction<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(state->device);
+    if (failure != nullptr) std::rethrow_exception(failure);
+    check(idle, "vkDeviceWaitIdle");
     Graphics::CheckPixelFunctionLds(graphicsContext());
     APS5_LOG_CHARS_OUT_DEBUG("VulkanDevice::WaitIdle complete");
 }
