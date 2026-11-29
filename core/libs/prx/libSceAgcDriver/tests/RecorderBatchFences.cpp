@@ -70,6 +70,7 @@ struct MockDevice {
     VkResult idleResult = VK_SUCCESS;
     std::string_view missingProc;
     std::function<void()> onEndCommands;
+    std::string_view missingFunction;
 };
 
 MockDevice mock;
@@ -263,7 +264,7 @@ PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
     };
     if (!mock.missingProc.empty() && mock.missingProc == name) return nullptr;
     const auto it = table.find(name);
-    return it == table.end() ? nullptr : it->second;
+    return it == table.end() || it->first == mock.missingFunction ? nullptr : it->second;
 }
 
 Context mockContext() {
@@ -469,23 +470,24 @@ void SubmitFailure(Mode mode) {
     {
         const auto recorder = Make(mode);
         Batch(*recorder, 0);
+        Batch(*recorder, 1);
         mock.submitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
         bool failed = false;
         try {
-            Batch(*recorder, 1);
+            Batch(*recorder, 2);
         } catch (const std::exception& error) {
             failed = std::string_view(error.what()).find("vkQueueSubmit recorder") != std::string_view::npos;
         }
         Expect(mode, failed, "a failed submission did not report its Vulkan failure");
-        Expect(mode, !recorder->Recording() && recorder->Submissions() == 1 && recorder->InFlightBatches() == 1 && mock.submits == 1, "a failed submission changed the batches in flight");
+        Expect(mode, !recorder->Recording() && recorder->Submissions() == 2 && recorder->InFlightBatches() == 2 && mock.submits == 2, "a failed submission changed the batches in flight");
         mock.submitResult = VK_SUCCESS;
         bool refused = false;
         try {
-            Batch(*recorder, 2);
+            Batch(*recorder, 3);
         } catch (const std::exception& error) {
             refused = std::string_view(error.what()).find("vkQueueSubmit recorder") != std::string_view::npos;
         }
-        Expect(mode, refused && mock.submits == 1, "a batch after a failed submission was not refused with its failure");
+        Expect(mode, refused && mock.submits == 2, "a batch after a failed submission was not refused with its failure");
         mock.waitResult = VK_ERROR_DEVICE_LOST;
         std::string reported;
         try {
@@ -495,8 +497,9 @@ void SubmitFailure(Mode mode) {
         }
         mock.waitResult = VK_SUCCESS;
         Expect(mode, reported.find("vkQueueSubmit recorder") != std::string::npos, "a sync whose wait failed after a failed submission reported '" + reported + "' instead of the submission's failure");
+        Expect(mode, recorder->InFlightBatches() == 0, "a sync after a failed submission stopped at a failed wait with " + Count(recorder->InFlightBatches()) + " batches in flight");
         CompleteAll();
-        Expect(mode, Settled(*recorder, 0) && recorder->Reap() && recorder->Idle(), "the batch submitted before a failed submission did not complete");
+        Expect(mode, Settled(*recorder, 0) && Settled(*recorder, 1) && recorder->Reap() && recorder->Idle(), "the batches submitted before a failed submission did not complete");
         if (mode == Mode::Fenceless) Expect(mode, mock.fenceCreates == 0, "a failed submission made a fence");
     }
     ExpectNoLeaks(mode);
@@ -546,6 +549,26 @@ void FailedSubmitAndWait(Mode mode) {
         Expect(mode, recorder->InFlightBatches() == 1 && !Settled(*recorder, 0), "a sync whose submit and wait both failed did not keep the batch no wait proved complete");
         recorder->Sync();
         Expect(mode, recorder->Idle() && Settled(*recorder, 0), "a sync after the failed submit and wait left the batch in flight");
+    }
+    ExpectNoLeaks(mode);
+}
+
+void FailedConstruction(Mode mode) {
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto before = Make(mode)->Id();
+    mock.missingFunction = "vkCmdDispatch";
+    bool failed = false;
+    try {
+        Recorder recorder(mockContext(), mode != Mode::NoTimeline);
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    mock.missingFunction = {};
+    Expect(mode, failed, "a recorder was made on a device without vkCmdDispatch");
+    {
+        const auto after = Make(mode);
+        Expect(mode, after->Id() == before + 2 && !Recorder::Alive(before + 1), "a recorder whose construction failed is still listed as alive");
     }
     ExpectNoLeaks(mode);
 }
@@ -751,6 +774,7 @@ int main() {
             SubmitFailure(mode);
             FailedSubmitSync(mode);
             FailedSubmitAndWait(mode);
+            FailedConstruction(mode);
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY);
