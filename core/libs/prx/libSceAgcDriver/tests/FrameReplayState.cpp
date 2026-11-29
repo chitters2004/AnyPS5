@@ -1172,6 +1172,46 @@ void testTraceWindow(const std::filesystem::path& directory) {
     AgcDriverUnregisterVideoOutput_nid_postfix(7, output);
 }
 
+void testAwaitedLabelAcrossChunks(const std::filesystem::path& directory, std::size_t split) {
+    constexpr std::uint64_t Ready = 0x1122334455667788ull;
+    auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
+    auto* const label = reinterpret_cast<std::uint64_t*>(bytes);
+    auto* const done = reinterpret_cast<std::uint32_t*>(bytes + 0x100);
+    auto* const commands = reinterpret_cast<std::uint32_t*>(bytes + 0x1000);
+    const auto value = std::as_bytes(std::span(&Ready, 1));
+    FrameCaptureWriter writer(directory);
+    writer.WriteDelta(1, 0, address(label), value.first(split));
+    writer.WriteDelta(1, 0, address(label) + split, value.subspan(split));
+    writer.Finish("{}");
+    const FrameCaptureReader reader(directory);
+    Options options;
+    options.pace = false;
+    options.release = false;
+    Replay replay{options, reader};
+    collectGroups(replay);
+    check(replay.groups[1].size() == 2, "the capture did not keep the awaited label in two chunks");
+    const std::array<std::uint32_t, 14> words{
+        0xc0070000u | (0x93u << 8u), 0x13u, static_cast<std::uint32_t>(address(label)), static_cast<std::uint32_t>(address(label) >> 32u),
+        static_cast<std::uint32_t>(Ready), static_cast<std::uint32_t>(Ready >> 32u), 0xffffffffu, 0xffffffffu, 0,
+        0xc0030000u | (0x37u << 8u), 0x100u, static_cast<std::uint32_t>(address(done)), static_cast<std::uint32_t>(address(done) >> 32u), 1};
+    std::memcpy(commands, words.data(), sizeof(words));
+    AgcDriverSubmitGraphics_nid_postfix(commands, static_cast<std::uint32_t>(words.size()));
+    const auto parked = [&] {
+        std::array<AgcDriver::AwaitedWait, 8> waits{};
+        const auto count = AgcDriverAwaitedWaits_nid_postfix(waits.data(), waits.size());
+        return std::any_of(waits.begin(), waits.begin() + static_cast<std::ptrdiff_t>(count), [&](const auto& wait) { return wait.address == address(label) && wait.bytes == sizeof(std::uint64_t); });
+    };
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!parked() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    check(parked(), "the 64-bit wait never reached the awaited-wait registry");
+    check(replay.restoreGroup(1, false).empty(), "an unheld awaited label was staged");
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::atomic_ref<std::uint32_t>(*done).load(std::memory_order_acquire) != 1 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    check(std::atomic_ref<std::uint32_t>(*done).load(std::memory_order_acquire) == 1, "the wait did not pass on the restored label");
+    check(AgcDriver::GuestMemory::LoadAlignedLabel(address(label), sizeof(std::uint64_t)) == Ready, "the restored label differs from the captured value");
+    AgcDriverWaitIdle_nid_postfix();
+}
+
 void testBlockingSubmission(const std::filesystem::path& directory) {
     auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
     auto* label = reinterpret_cast<std::uint32_t*>(bytes);
@@ -1540,6 +1580,8 @@ int main(int argc, char** argv) {
         else if (mode == "tokens") testEopTokens();
         else if (mode == "reservations" || mode == "reservation_failure") testRepeatedReservations(directory, mode == "reservation_failure");
         else if (mode == "blocking") testBlockingSubmission(directory);
+        else if (mode == "awaited_label_split_dword") testAwaitedLabelAcrossChunks(directory, sizeof(std::uint32_t));
+        else if (mode == "awaited_label_split_halfword") testAwaitedLabelAcrossChunks(directory, sizeof(std::uint16_t));
         else if (mode == "environment") testColdPipelines();
         else if (mode == "shader" || mode == "shader_host") testShaderCode(directory, mode == "shader_host");
         else throw std::runtime_error("unknown test");
