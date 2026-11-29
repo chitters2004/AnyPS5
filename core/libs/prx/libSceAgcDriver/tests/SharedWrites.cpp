@@ -83,6 +83,48 @@ void benchmark(bool labels = false, bool backing = true) {
     }
 }
 
+void benchmarkLabelRoutes() {
+#ifdef __linux__
+    require(WriteWatched(), "write tracking unavailable for benchmark");
+    std::thread([] {}).join();
+    Mapping mapping(2u << 20u);
+    std::array<std::byte, 8> source{};
+    for (const std::size_t bytes : {std::size_t{4}, std::size_t{8}}) {
+        std::array<std::vector<double>, 2> times;
+        std::array<std::uint64_t, 2> faults{};
+        for (unsigned pass = 0; pass < 21; ++pass) {
+            for (const unsigned route : {0u, 1u}) {
+                rusage before{}, after{};
+                getrusage(RUSAGE_THREAD, &before);
+                const auto start = std::chrono::steady_clock::now();
+                for (unsigned i = 0; i < 256; ++i) {
+                    source[0] = static_cast<std::byte>(i);
+                    BumpCollectEpoch();
+                    CheckRange(mapping.data, bytes, 4, true);
+                    if (route == 0) {
+                        StoreOwnBytes(mapping.Address(), bytes, [&](std::span<std::byte> image) {
+                            require(GuestArena::GuestArenaWriteSharedBacking_nid_no_patch(mapping.Address(), source.data(), bytes), "backing view refused the label");
+                            if (!image.empty()) std::memcpy(image.data(), source.data(), bytes);
+                        });
+                    } else StoreOwnBytes(mapping.Address(), std::span(source).first(bytes));
+                }
+                const auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 256;
+                getrusage(RUSAGE_THREAD, &after);
+                if (pass != 0) {
+                    faults[route] += after.ru_minflt - before.ru_minflt;
+                    times[route].push_back(us);
+                }
+                require(std::memcmp(mapping.data, source.data(), bytes) == 0, "copied data differs");
+            }
+        }
+        for (const unsigned route : {0u, 1u}) {
+            std::sort(times[route].begin(), times[route].end());
+            std::cout << "route=" << (route == 0 ? "backing" : "release") << " bytes=" << bytes << " median_us=" << times[route][10] << " faults=" << faults[route] << " operations=5120\n";
+        }
+    }
+#endif
+}
+
 void smallStores() {
     Mapping mapping(2u << 16u);
     auto* data = static_cast<std::byte*>(mapping.data);
@@ -309,6 +351,7 @@ int main(int argc, char** argv) {
         }
         else if (argc == 2 && std::string_view(argv[1]) == "--benchmark") benchmark();
         else if (argc == 2 && std::string_view(argv[1]) == "--benchmark-labels") benchmark(true);
+        else if (argc == 2 && std::string_view(argv[1]) == "--benchmark-label-routes") benchmarkLabelRoutes();
         else if (argc == 2 && std::string_view(argv[1]) == "--benchmark-fallback") benchmark(false, false);
         else if (argc == 2 && std::string_view(argv[1]) == "--benchmark-labels-fallback") benchmark(true, false);
         else {
