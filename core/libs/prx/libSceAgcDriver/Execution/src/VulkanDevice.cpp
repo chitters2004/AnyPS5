@@ -3825,7 +3825,7 @@ VulkanDevice::CopyOutcome VulkanDevice::CopyBuffer(std::uint64_t destination, st
         // outstanding on the range) and nothing recorded.
         std::vector<std::byte> expected;
         if (verify) expected.assign(reinterpret_cast<const std::byte*>(source), reinterpret_cast<const std::byte*>(source) + bytes);
-        if (const auto width = GuestMemory::LabelStoreWidth(destination, bytes); width != 0) {
+        if (const auto width = GuestMemory::LabelStoreWidth(destination, bytes); false && width != 0) {
             std::array<std::byte, sizeof(std::uint64_t)> copied{};
             std::memcpy(copied.data(), reinterpret_cast<const void*>(source), bytes);
             GuestMemory::StoreOwnLabels(destination, std::span(copied).first(bytes), width);
