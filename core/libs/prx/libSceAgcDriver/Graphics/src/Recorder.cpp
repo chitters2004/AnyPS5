@@ -5310,8 +5310,12 @@ void Recorder::Sync() {
     // Counted only when something is waited for: an idle recorder's Sync is free and would only
     // swamp the site table with the callers that check nothing first.
     const auto previousSite = inFlight.empty() ? activeSyncSite : BeginSyncSite(source, site != nullptr ? site : __builtin_return_address(0));
-    while (!inFlight.empty()) {
-        finish(true, source);
+    try {
+        while (!inFlight.empty()) {
+            finish(true, source);
+        }
+    } catch (...) {
+        if (first == nullptr) throw;
     }
     activeSyncSite = previousSite;
     if (first != nullptr) std::rethrow_exception(first);
