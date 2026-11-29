@@ -196,6 +196,50 @@ void RequireCount(std::uint32_t covered, std::uint32_t expected, const std::stri
     if (covered != expected) failures.push_back(what + ": " + std::to_string(covered) + " pixels passed, expected " + std::to_string(expected));
 }
 
+AgcDriver::Graphics::DepthTarget Target(const DepthFastClearHarness::Surface& surface, VkExtent2D extent = {Width, Height}) {
+    AgcDriver::Graphics::DepthTarget target{surface.depth, surface.stencil, extent, surface.format, 1.0f, surface.clearStencil, surface.htile, surface.htileStencil};
+    target.firstSlice = surface.slice;
+    target.depthSwizzle = surface.swizzle;
+    target.pipeBankXor = surface.pipeBankXor;
+    return target;
+}
+
+template <typename Call>
+void Held(Call&& call) {
+    std::exception_ptr failure;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        try {
+            call();
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }
+    if (failure != nullptr) std::rethrow_exception(failure);
+}
+
+void HeldBind(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Surface& surface, VkExtent2D extent = {Width, Height}) {
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    Held([&] { AgcDriver::Graphics::DepthSurfaceView(context, Target(surface, extent)); });
+}
+
+class ScopedRecorder {
+public:
+    explicit ScopedRecorder(const AgcDriver::Graphics::Context& context) : previous(AgcDriver::Graphics::Recorder::Active()), recorder(std::make_unique<AgcDriver::Graphics::Recorder>(context, true)) { recorder->Activate(); }
+    ScopedRecorder(const ScopedRecorder&) = delete;
+    ScopedRecorder& operator=(const ScopedRecorder&) = delete;
+    ~ScopedRecorder() {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder.reset();
+        if (previous != nullptr) previous->Activate();
+    }
+    AgcDriver::Graphics::Recorder& operator*() const { return *recorder; }
+
+private:
+    AgcDriver::Graphics::Recorder* previous;
+    std::unique_ptr<AgcDriver::Graphics::Recorder> recorder;
+};
+
 void NewSurfaceCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, VkFormat format, bool flushed, const std::string& what, std::uint32_t layers = 1, std::uint32_t swizzle = 0) {
     for (std::uint32_t layer = 0; layer < layers; ++layer) Fill(plane + layer * PlaneBytes, format);
     StoreRow(device, plane, format, layers);
@@ -406,7 +450,7 @@ void SeedFaultCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness:
     AgcDriver::Graphics::SetDepthPublicationHookForTest(FaultWhileSeeding);
     bool threw = false;
     try {
-        static_cast<void>(DepthFastClearHarness::Draw(device, shaders, Plane(plane, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle()), {}, PatternExtent, PatternPixels));
+        HeldBind(device, Plane(plane, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle()), PatternExtent);
     } catch (const std::runtime_error& error) {
         threw = std::string(error.what()).find("injected seed fault") != std::string::npos;
     }
@@ -433,7 +477,7 @@ void AllocationFailureCase(AgcDriver::VulkanDevice& device, const DepthFastClear
     AgcDriver::Graphics::SetDepthPublicationHookForTest(FailAllocationsWhileSeeding);
     bool threw = false;
     try {
-        static_cast<void>(DepthFastClearHarness::Draw(device, shaders, Plane(plane, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle()), {}, PatternExtent, PatternPixels));
+        HeldBind(device, Plane(plane, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle()), PatternExtent);
     } catch (const std::bad_alloc&) {
         threw = true;
     }
@@ -637,14 +681,6 @@ void PipeBankXorCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarnes
     RequirePattern(device, shaders, plane, true, "the seeded depth surface with pipe/bank XOR 0xcf00 after the CPU inverted its plane", pipeBankXor);
 }
 
-AgcDriver::Graphics::DepthTarget Target(const DepthFastClearHarness::Surface& surface, VkExtent2D extent = {Width, Height}) {
-    AgcDriver::Graphics::DepthTarget target{surface.depth, surface.stencil, extent, surface.format, 1.0f, surface.clearStencil, surface.htile, surface.htileStencil};
-    target.firstSlice = surface.slice;
-    target.depthSwizzle = surface.swizzle;
-    target.pipeBankXor = surface.pipeBankXor;
-    return target;
-}
-
 std::vector<std::uint32_t> ReadDepthImage(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::DepthTarget& target) {
     device.WaitIdle();
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -758,7 +794,7 @@ void SeedFaultOwnerCase(AgcDriver::VulkanDevice& device, const DepthFastClearHar
     AgcDriver::Graphics::SetDepthPublicationHookForTest(FaultWhileSeeding);
     bool threw = false;
     try {
-        static_cast<void>(DepthFastClearHarness::Draw(device, shaders, faulted, {.depthTest = false, .stencilTest = true, .stencil = equalOne}));
+        HeldBind(device, faulted);
     } catch (const std::runtime_error& error) {
         threw = std::string(error.what()).find("injected seed fault") != std::string::npos;
     }
@@ -875,8 +911,7 @@ bool BindThrowsInjected(const AgcDriver::Graphics::Context& context, const AgcDr
     AgcDriver::Graphics::SetDepthPublicationHookForTest(FaultWhileSeeding);
     bool threw = false;
     try {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        AgcDriver::Graphics::DepthSurfaceView(context, target);
+        Held([&] { AgcDriver::Graphics::DepthSurfaceView(context, target); });
     } catch (const std::runtime_error& error) {
         threw = std::string(error.what()).find("injected seed fault") != std::string::npos;
     }
@@ -983,8 +1018,7 @@ void StaleOwnerFlushFailureCase(AgcDriver::VulkanDevice& device, const DepthFast
         RequireCount(DepthFastClearHarness::Draw(device, shaders, Plane(plane, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle()), {.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}), Covered, "a 64x32 D32 depth surface writing depth 0.25 on the GPU over a 0.75 plane");
     };
     const auto bind = [&] {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        AgcDriver::Graphics::DepthSurfaceView(context, target);
+        Held([&] { AgcDriver::Graphics::DepthSurfaceView(context, target); });
     };
     const auto requireContents = [&](const std::string& at) {
         try {
@@ -1073,6 +1107,7 @@ struct HeldBatchResult {
     bool parked = false;
     bool behindHeld = false;
     bool drained = false;
+    bool refused = false;
     std::uint64_t released = 0;
 };
 
@@ -1113,10 +1148,11 @@ HeldBatchResult DiscardBehindHeldBatch(AgcDriver::VulkanDevice& device, const st
         if (!stop.stop_requested() && release()) timedOut = true;
     });
     device.WaitIdle();
+    ScopedRecorder scoped(context);
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         auto* recorder = AgcDriver::Graphics::Recorder::Active();
-        if (recorder != nullptr && recorder->Device() == context.device) {
+        if (recorder == &*scoped) {
             result.recorded = record(context);
             result.empty = !recorder->Recording();
             result.checked = !result.empty;
@@ -1162,13 +1198,17 @@ HeldBatchResult DiscardBehindHeldBatch(AgcDriver::VulkanDevice& device, const st
     watchdog.request_stop();
     watchdog.join();
     result.waited = timedOut;
-    device.WaitIdle();
     if (result.checked) {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        if (auto* recorder = AgcDriver::Graphics::Recorder::Active(); recorder != nullptr && recorder->Device() == context.device) {
-            recorder->Sync();
-            recorder->FlushDeferredReleases();
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            try {
+                (*scoped).Sync();
+            } catch (const std::exception&) {
+                result.refused = true;
+            }
+            (*scoped).FlushDeferredReleases();
         }
+        for (int attempt = 0; attempt < 5000 && !watch.expired(); ++attempt) std::this_thread::sleep_for(1ms);
         result.drained = watch.expired();
     }
     context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, hold, nullptr);
@@ -1184,6 +1224,7 @@ void RequireHeldBatch(const HeldBatchResult& result, const std::string& what) {
     if (!result.discarded) failures.push_back(what + ": the batch after the held one was not discarded by the injected submit failure");
     else if (!result.parked) failures.push_back(what + ": the discarded batch destroyed the objects it kept while the held batch was still pending");
     if (!result.drained) failures.push_back(what + ": the objects kept by the discarded batch outlived the held batch's finish and the deferred releases");
+    if (result.discarded && !result.refused) failures.push_back(what + ": a sync after the discarded batch was not refused");
     if (result.waited) failures.push_back(what + ": creating another surface waited for the held batch");
 }
 
@@ -1228,6 +1269,7 @@ void DiscardAllocationFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t*
         if (!result.drained) failures.push_back(at + ": the objects kept by the discarded batch outlived the held batch's finish and the deferred releases");
         if (!result.discarded) continue;
         ++discards;
+        if (!result.refused) failures.push_back(at + ": a sync after the discarded batch was not refused");
         if (!result.parked) failures.push_back(at + ": the discarded batch destroyed the objects it kept while the held batch was still pending");
     }
     if (discards == 0u) failures.push_back(what + ": no failed allocation discarded the batch");
@@ -1280,7 +1322,7 @@ std::size_t AllocationsUpTo(std::size_t limit, const std::function<void()>& call
     FailEveryAllocationAfter_nid_no_patch(limit);
 #endif
     try {
-        call();
+        Held(call);
     } catch (const std::exception&) {
         failed = true;
     }
@@ -1384,7 +1426,7 @@ void RestoreCapacityCase(AgcDriver::VulkanDevice& device, std::uint8_t* stored, 
         restoreArmed = true;
         bool threw = false;
         try {
-            AgcDriver::Graphics::StorageTexture::FlushPending(Address(stored), PlaneBytes, nullptr, "test");
+            Held([&] { AgcDriver::Graphics::StorageTexture::FlushPending(Address(stored), PlaneBytes, nullptr, "test"); });
         } catch (const InjectedRestoreFault&) {
             threw = true;
         }
@@ -1414,8 +1456,7 @@ void SyncFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* plane) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     const auto target = Target(Plane(plane, VK_FORMAT_D32_SFLOAT, 0, ZSwizzle()));
     const auto bind = [&] {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        AgcDriver::Graphics::DepthSurfaceView(context, target);
+        Held([&] { AgcDriver::Graphics::DepthSurfaceView(context, target); });
     };
     const auto requireDepth = [&](float depth, const std::string& at) {
         try {
@@ -1473,7 +1514,7 @@ void PendingMirrorSyncFailureCase(AgcDriver::VulkanDevice& device, const DepthFa
     AgcDriver::Graphics::StorageTexture::SetFlushSelectedHookForTest(FaultWhenFlushSelected);
     bool threw = false;
     try {
-        static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(plane), PlaneBytes));
+        Held([&] { static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(Address(plane), PlaneBytes)); });
     } catch (const std::runtime_error& error) {
         threw = std::string(error.what()).find("injected flush fault") != std::string::npos;
     }
@@ -1481,8 +1522,7 @@ void PendingMirrorSyncFailureCase(AgcDriver::VulkanDevice& device, const DepthFa
     Require(!flushFaultArmed && threw, what + ": the store of unit 0 did not fail once its flush selected the mirror");
     Require(AgcDriver::Graphics::StorageTexture::FindPending(Address(plane), PlaneBytes) != nullptr, what + ": unit 0 is not pending in the mirror after its failed store");
     const auto bind = [&] {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        AgcDriver::Graphics::DepthSurfaceView(context, target);
+        Held([&] { AgcDriver::Graphics::DepthSurfaceView(context, target); });
     };
     const auto requireDepth = [&](float depth, const std::string& at) {
         try {
@@ -1641,8 +1681,7 @@ void CachedStorageFailureCase(AgcDriver::VulkanDevice& device, std::uint8_t* pla
     device.WaitIdle();
     Require(AgcDriver::Graphics::StorageTexture::FindLive(Address(plane), PlaneBytes) != nullptr, what + ": the stored row is not held by a flushed, live storage image");
     const auto bind = [&] {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        AgcDriver::Graphics::DepthSurfaceView(context, target);
+        Held([&] { AgcDriver::Graphics::DepthSurfaceView(context, target); });
     };
 #ifdef APS5_AGC_ALLOCATION_COUNT
     std::size_t aborted = 0;

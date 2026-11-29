@@ -719,7 +719,8 @@ void SubmitRace(const std::shared_ptr<AgcDriver::VulkanDevice>& device) {
     Require(reason == "injected driver failure", "a submit during which the driver failed threw '" + reason + "' instead of the failure");
     Require(recorder.Submissions() == submitted, "a batch was submitted after the driver failed during its submit");
     Require(!recorder.Recording(), "the batch whose submit the driver failure interrupted stayed open");
-    device->WaitIdle();
+    const auto waited = Escape([&] { device->WaitIdle(); });
+    Require(waited == "injected driver failure", "a device wait after the driver failed during a submit threw '" + waited + "' instead of the failure");
     Require(unfinished->First() == 0, "the batch whose submit the driver failure interrupted ran");
     std::puts("a driver failure reported while a batch is being submitted stops that submit");
 }

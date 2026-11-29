@@ -544,7 +544,13 @@ void FailedSubmitAndWait(Mode mode) {
         mock.idleResult = VK_SUCCESS;
         Expect(mode, reported.find("vkQueueSubmit recorder") != std::string::npos, "a sync whose submit and wait both failed reported '" + reported + "', not the submit's failure");
         Expect(mode, recorder->InFlightBatches() == 1 && !Settled(*recorder, 0), "a sync whose submit and wait both failed did not keep the batch no wait proved complete");
-        recorder->Sync();
+        std::string again;
+        try {
+            recorder->Sync();
+        } catch (const std::exception& error) {
+            again = error.what();
+        }
+        Expect(mode, again.find("vkQueueSubmit recorder") != std::string::npos, "a sync after the failed submit and wait reported '" + again + "', not the submit's failure");
         Expect(mode, recorder->Idle() && Settled(*recorder, 0), "a sync after the failed submit and wait left the batch in flight");
     }
     ExpectNoLeaks(mode);
