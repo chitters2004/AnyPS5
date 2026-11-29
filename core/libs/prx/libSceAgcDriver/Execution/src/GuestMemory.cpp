@@ -3312,7 +3312,7 @@ static void storeGuestBytes(std::uint64_t address, std::span<const std::byte> so
         std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).store(word, std::memory_order_release);
         return;
     }
-    if ((source.size() == sizeof(std::uint32_t) || source.size() == sizeof(std::uint64_t)) && address % sizeof(std::uint32_t) == 0) {
+    if (WritePublishesLabels(address, source.size())) {
         for (std::size_t at = 0; at < source.size(); at += sizeof(std::uint32_t)) {
             std::uint32_t word = 0;
             std::memcpy(&word, source.data() + at, sizeof(word));
@@ -3325,7 +3325,7 @@ static void storeGuestBytes(std::uint64_t address, std::span<const std::byte> so
 
 static void copyOwnBytes(std::uint64_t address, std::span<const std::byte> source) {
 #ifndef _WIN32
-    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() && GuestArena::GuestArenaWriteSharedBacking_nid_no_patch(address, source.data(), source.size())) return;
+    if (!WritePublishesLabels(address, source.size()) && GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() && GuestArena::GuestArenaWriteSharedBacking_nid_no_patch(address, source.data(), source.size())) return;
 #endif
     storeGuestBytes(address, source);
 }
