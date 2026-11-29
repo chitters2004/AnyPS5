@@ -13,12 +13,6 @@ DWORD HostThreadLocalSlot() {
     static const DWORD slot = FlsAlloc(+[](void* value) { delete static_cast<TValue*>(value); });
     return slot;
 }
-#else
-template<typename TValue, typename TTag>
-TValue*& HostThreadLocalPresent() noexcept {
-    thread_local TValue* present = nullptr;
-    return present;
-}
 #endif
 
 template<typename TValue, typename TTag>
@@ -34,13 +28,8 @@ TValue& HostThreadLocal() {
     }
     return *value;
 #else
-    struct Holder {
-        TValue value;
-        Holder() { HostThreadLocalPresent<TValue, TTag>() = &value; }
-        ~Holder() { HostThreadLocalPresent<TValue, TTag>() = nullptr; }
-    };
-    static thread_local Holder holder;
-    return holder.value;
+    static thread_local TValue value;
+    return value;
 #endif
 }
 
@@ -50,7 +39,7 @@ TValue* HostThreadLocalIfPresent() noexcept {
     const DWORD slot = HostThreadLocalSlot<TValue, TTag>();
     return slot == FLS_OUT_OF_INDEXES ? nullptr : static_cast<TValue*>(FlsGetValue(slot));
 #else
-    return HostThreadLocalPresent<TValue, TTag>();
+    return &HostThreadLocal<TValue, TTag>();
 #endif
 }
 
