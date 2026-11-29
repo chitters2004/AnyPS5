@@ -200,10 +200,11 @@ double submitUs = 0, submitMaxUs = 0;
 constexpr std::size_t WaiterSlots = 16;
 std::atomic<int> unlockedWaiters[WaiterSlots]{};
 std::atomic<int>& WaitersOf(std::uint64_t id) { return unlockedWaiters[id % WaiterSlots]; }
-// Recorders alive, by id (own mutex, taken under the GpuMutex or with nothing held): a thread that
+// Recorders alive (own mutex, taken under the GpuMutex or with nothing held): a thread that
 // released the GpuMutex around a wait learns whether its recorder still exists before touching it.
 AgcDriver::Mutex liveRecordersMutex;
-std::vector<std::uint64_t> liveRecorders;
+std::vector<Recorder*> liveRecorders;
+std::atomic<bool> anyRecorderFailed{false};
 std::atomic<std::uint64_t> nextRecorderId{1};
 std::atomic<std::uint64_t> samplesPassed{0};
 constexpr std::uint32_t SampleFoldCapacity = 64;
@@ -260,7 +261,7 @@ struct SamplePool {
 
 bool RecorderAlive(std::uint64_t id) {
     std::lock_guard lock(liveRecordersMutex);
-    return std::find(liveRecorders.begin(), liveRecorders.end(), id) != liveRecorders.end();
+    return std::any_of(liveRecorders.begin(), liveRecorders.end(), [id](const Recorder* recorder) { return recorder->Id() == id; });
 }
 
 // Completion actions in progress on this thread (finish()): a pending-write sync the flush hook
@@ -1407,10 +1408,6 @@ struct Recorder::ProgressWatcher {
 };
 
 Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(context), id(nextRecorderId.fetch_add(1)) {
-    {
-        std::lock_guard lock(liveRecordersMutex);
-        liveRecorders.push_back(id);
-    }
     // Idempotent: the same hook for every recorder (the deferred lists are per thread, not per recorder).
     GuestMemory::SetGpuUnlockHook(&ReleaseDeferredKeeps);
     if (ProcTable() && context.deviceProc != nullptr) {
@@ -1429,7 +1426,20 @@ Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(co
         cmdPushConstants = context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants");
         cmdDispatch = context.Function<PFN_vkCmdDispatch>("vkCmdDispatch");
     }
-    if (!timelineSemaphores) return;
+    if (timelineSemaphores) createTimeline();
+    try {
+        std::lock_guard lock(liveRecordersMutex);
+        liveRecorders.push_back(this);
+    } catch (...) {
+        if (timeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, timeline, nullptr);
+        throw;
+    }
+}
+
+void Recorder::createTimeline() {
+    if (ProcTable() && context.deviceProc != nullptr) {
+        getSemaphoreCounterValue = context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR");
+    }
     // The timeline starts at 0 and every Submit signals its serial (1, 2, ...): a value that only
     // grows, so a thread waiting for it outside the mutex can never observe a reset or a reused
     // handle (the batch fences are pooled and reset in release()). A failure here only disables the
@@ -1445,9 +1455,6 @@ Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(co
         return;
     }
     fenceless = std::getenv("APS5_BATCH_FENCES") == nullptr;
-    if (ProcTable() && context.deviceProc != nullptr) {
-        getSemaphoreCounterValue = context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR");
-    }
 }
 
 Recorder::~Recorder() {
@@ -1455,6 +1462,8 @@ Recorder::~Recorder() {
         Sync();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
+    } catch (...) {
+        std::fprintf(stderr, "[gpu] recorder teardown: a non-standard exception\n");
     }
     bool lost = false;
     if (!inFlight.empty()) {
@@ -1490,7 +1499,7 @@ Recorder::~Recorder() {
         // failure paths do; a worker dropping the last device reference after releasing its lock
         // would run this without the mutex, concurrently with a relocked waiter.
         std::lock_guard lock(liveRecordersMutex);
-        liveRecorders.erase(std::remove(liveRecorders.begin(), liveRecorders.end(), id), liveRecorders.end());
+        liveRecorders.erase(std::remove(liveRecorders.begin(), liveRecorders.end(), this), liveRecorders.end());
     }
     while (WaitersOf(id).load(std::memory_order_acquire) != 0) std::this_thread::yield();
     // The kept objects of every batch this thread finished (Sync() above included) belong to the
@@ -2284,6 +2293,7 @@ void Recorder::recordKeyStores(bool forWriter) {
 void Recorder::ensureOpen() {
     GuestMemory::AssertGpuLockHeld("Recorder::Commands");
     if (open == nullptr) {
+        refuseAfterFailure();
         ++passGeneration;
         auto batch = std::make_unique<Batch>();
         batch->sampleBatch = ++sampleBatches;
@@ -4211,6 +4221,7 @@ void Recorder::FailNextDiscardRegistrationsForTest(unsigned count) {
 }
 
 void Recorder::OnWriteComplete(std::uint64_t address, std::size_t bytes, std::function<void()> action) {
+    refuseAfterFailure();
     const auto end = address + bytes;
     Batch* holder = open != nullptr && overlaps(*open, address, end) ? open.get() : nullptr;
     for (auto batch = inFlight.rbegin(); holder == nullptr && batch != inFlight.rend(); ++batch) {
@@ -4854,6 +4865,7 @@ bool Recorder::unsignaled(std::uint64_t serial) const {
 }
 
 void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool storedOnGpu) {
+    refuseAfterFailure();
     Require(open != nullptr || !inFlight.empty(), "no batch to append a completion label to");
     Batch& batch = open != nullptr ? *open : *inFlight.back();
     std::vector<std::byte> copy(bytes.begin(), bytes.end());
@@ -4899,6 +4911,7 @@ void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte
 }
 
 bool Recorder::AfterRecordedWork(std::function<void()> action) {
+    refuseAfterFailure();
     if (Idle()) return false;
     Batch& batch = open != nullptr ? *open : *inFlight.back();
     batch.completions.push_back(std::move(action));
@@ -4984,6 +4997,16 @@ void Recorder::FailNextSubmitsForTest(unsigned count) {
 }
 
 void Recorder::Submit() {
+    refuseAfterFailure();
+    try {
+        submitOpen();
+    } catch (...) {
+        if (unsubmitted != nullptr) abandon(std::move(unsubmitted), std::current_exception());
+        throw;
+    }
+}
+
+void Recorder::submitOpen() {
     PerformanceTimer frameTiming("Recorder.Submit");
     // The work count is cleared even when nothing is open: the driver counts a dispatch after its
     // call returns (outside the mutex), so a submit by another thread in between leaves a stale
@@ -5021,13 +5044,13 @@ void Recorder::Submit() {
         for (const auto& [begin, end] : notedReads(*open)) open->readGeneration = std::max(open->readGeneration, GuestMemory::CollectWrites(begin, end - begin));
     }
     auto batch = std::move(open);
-    struct DiscardUnsubmitted {
+    struct HandOverUnsubmitted {
         Recorder& recorder;
         std::unique_ptr<Batch>& batch;
-        ~DiscardUnsubmitted() {
-            if (batch != nullptr && !batch->submitted) recorder.discard(std::move(batch));
+        ~HandOverUnsubmitted() {
+            if (batch != nullptr && !batch->submitted) recorder.unsubmitted = std::move(batch);
         }
-    } discardUnsubmitted{*this, batch};
+    } handOverUnsubmitted{*this, batch};
     Check(function(endCommandBuffer, "vkEndCommandBuffer")(batch->commands), "vkEndCommandBuffer recorder");
     if (injectedSubmitFailures.load(std::memory_order_relaxed) != 0 && injectedSubmitFailures.fetch_sub(1, std::memory_order_relaxed) != 0) throw std::runtime_error("vkQueueSubmit recorder: injected failure");
     VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -5207,14 +5230,25 @@ void Recorder::Sync() {
     PerformanceTimer frameTiming("Recorder.Sync");
     const auto source = std::exchange(announcedSource, 4);
     const void* site = std::exchange(announcedSite, nullptr);
-    Submit();
+    try {
+        Submit();
+    } catch (...) {
+        if (failure == nullptr) throw;
+    }
     // Counted only when something is waited for: an idle recorder's Sync is free and would only
     // swamp the site table with the callers that check nothing first.
     const auto previousSite = inFlight.empty() ? activeSyncSite : BeginSyncSite(source, site != nullptr ? site : __builtin_return_address(0));
     while (!inFlight.empty()) {
-        finish(true, source);
+        const auto pending = inFlight.size();
+        try {
+            finish(true, source);
+        } catch (...) {
+            if (failure == nullptr) throw;
+            if (inFlight.size() == pending) break;
+        }
     }
     activeSyncSite = previousSite;
+    refuseAfterFailure();
 }
 
 void Recorder::FlushDeferredReleases() {
@@ -5713,6 +5747,37 @@ void Recorder::park(std::unique_ptr<Batch> batch) noexcept {
     host.parked = std::move(batch);
     host.parkedBytes += bytes;
     inFlightKeptBytes += bytes;
+}
+
+void Recorder::abandon(std::unique_ptr<Batch> batch, std::exception_ptr error) noexcept {
+    if (failure == nullptr) {
+        failure = std::move(error);
+        anyRecorderFailed.store(true, std::memory_order_release);
+    }
+    discard(std::move(batch));
+}
+
+void Recorder::refuseAfterFailure() const {
+    if (failure != nullptr) std::rethrow_exception(failure);
+}
+
+std::exception_ptr Recorder::Failure() const {
+    return failure;
+}
+
+void Recorder::RefuseOnFailedDevice(VkDevice device) {
+    if (!anyRecorderFailed.load(std::memory_order_acquire)) return;
+    std::exception_ptr found;
+    {
+        std::lock_guard lock(liveRecordersMutex);
+        for (const auto* recorder : liveRecorders) {
+            if (recorder->context.device == device && recorder->failure != nullptr) {
+                found = recorder->failure;
+                break;
+            }
+        }
+    }
+    if (found != nullptr) std::rethrow_exception(found);
 }
 
 void Recorder::removeLabels(Batch& batch) {

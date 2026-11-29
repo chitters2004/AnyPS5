@@ -315,16 +315,13 @@ void RetentionAfterFailedSubmission() {
     }
     mock.endResult = VK_SUCCESS;
     Expect(failed && owner.use_count() == 1, "a failed batch kept its retained owner");
-    recorder.Retain(owner);
-    Expect(owner.use_count() == 2, "the replacement batch did not retain a live owner the failed batch had retained");
-    recorder.Retain(owner);
-    Expect(owner.use_count() == 2, "the replacement batch retained an owner twice");
-    recorder.Submit();
-    Expect(!recorder.Reap() && owner.use_count() == 2, "the replacement batch released its owner before its fence");
-    for (auto& [fence, signaled] : mock.signaled) signaled = true;
-    Expect(recorder.Reap(), "the replacement batch was not retired after its fence");
-    recorder.FlushDeferredReleases();
-    Expect(EventuallyTrue([&] { return owner.use_count() == 1; }), "the replacement batch kept its owner after its fence");
+    bool refused = false;
+    try {
+        recorder.Retain(owner);
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    Expect(refused && owner.use_count() == 1, "a recorder whose batch failed retained an owner for new work");
 }
 
 void SeparateStoresOfOneRunAreOrdered() {
@@ -419,7 +416,13 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
         Expect(mock.idleWaits == (submitResult == VK_ERROR_DEVICE_LOST ? 1u : 0u), "a failed submission did not settle device loss before releasing its resources");
         mock.lostSubmissionPending = false;
         mock.endResult = mock.submitResult = VK_SUCCESS;
-        recorder.Sync();
+        bool refused = false;
+        try {
+            recorder.Sync();
+        } catch (const std::exception&) {
+            refused = true;
+        }
+        Expect(refused, "a sync after the failed submission was not refused");
         Expect(recorder.Idle() && !completed && earlierCompleted && earlierWrittenBack,
             "sync ran the failed batch's completions or lost the earlier batch's completions");
         Expect(recorder.InFlightKeptBytes() == 0, "the failed batch's objects stayed counted in flight after the earlier batch's completion");

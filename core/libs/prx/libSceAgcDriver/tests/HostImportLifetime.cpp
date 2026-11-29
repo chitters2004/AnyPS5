@@ -224,6 +224,13 @@ public:
         ClearHostImports(context.device);
     }
 
+    void Renew() {
+        std::lock_guard gpu(GpuMutex());
+        recorder.reset();
+        recorder = std::make_unique<Recorder>(context);
+        recorder->Activate();
+    }
+
     Context context;
     Tracking calls;
     std::unique_ptr<Recorder> recorder;
@@ -490,6 +497,17 @@ void productionWaiterFailure(Fixture& fixture) {
     Require(failure == "AGC graphics: vkQueueSubmit recorder: Vulkan result -1" && !applied, "production pin waiter did not propagate the original Vulkan error before host apply");
     Require(!imported->destroyed.load() && !imported->freed.load(), "failed production waiter retired its host import");
     Require(HostImportCovers(fixture.context, allocation.Address(), allocation.bytes), "failed production waiter removed the live import");
+    std::string refused;
+    {
+        std::lock_guard gpu(GpuMutex());
+        try {
+            fixture.recorder->Sync();
+        } catch (const std::runtime_error& error) {
+            refused = error.what();
+        }
+    }
+    Require(refused == failure, "a sync after the failed production waiter was not refused with its failure ('" + refused + "')");
+    fixture.Renew();
     {
         std::lock_guard gpu(GpuMutex());
         recordCopy();
