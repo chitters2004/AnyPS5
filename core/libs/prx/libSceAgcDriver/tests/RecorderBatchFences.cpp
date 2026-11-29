@@ -529,6 +529,30 @@ void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
     ExpectNoLeaks(mode);
 }
 
+void SubmitRace(Mode mode) {
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        recorder->NotePendingWrite(Address(0), Length);
+        const auto submits = mock.submits;
+        mock.onEndCommands = [&recorder] {
+            std::thread reporter([&recorder] { recorder->ReportFailure(std::make_exception_ptr(std::runtime_error("injected driver failure"))); });
+            reporter.join();
+        };
+        std::string refusal;
+        try {
+            recorder->Submit();
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        mock.onEndCommands = nullptr;
+        Expect(mode, refusal == "injected driver failure", "a submit raced by a driver failure threw '" + refusal + "' instead of the failure");
+        Expect(mode, mock.submits == submits && !recorder->Recording(), "a submit raced by a driver failure reported from another thread reached the queue");
+    }
+    ExpectNoLeaks(mode);
+}
+
 void FailedPoll(Mode mode) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -666,6 +690,7 @@ int main() {
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY);
+            SubmitRace(mode);
             FailedPoll(mode);
         }
         FailedConstruction();
