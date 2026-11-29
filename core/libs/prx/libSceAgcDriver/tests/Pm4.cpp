@@ -1034,13 +1034,13 @@ void testLabelInWiderWritePolledAcrossThreads() {
         AgcDriver::QueueState state;
         execute(state, makePacket(0x37, {0x100, low(&shared.label), high(&shared.label), 1, 2, 3}));
     });
+    check(shared.after == 3, "the dword after the label was not written");
     poll(0x1122334455667788ull, "a label inside a byte-aligned guest write was seen before the data written ahead of it", [&] {
         std::array<std::byte, 15> bytes{};
         const std::uint64_t value = 0x1122334455667788ull;
         std::memcpy(bytes.data() + 3, &value, sizeof(value));
         AgcDriver::GuestMemory::Write(label - 3, bytes, 1);
     });
-    check(shared.after == 3, "the dword after the label was not written");
 }
 
 void testConditionalValidation() {
