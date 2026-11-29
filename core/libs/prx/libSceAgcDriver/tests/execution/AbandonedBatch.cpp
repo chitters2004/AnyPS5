@@ -131,10 +131,12 @@ bool RefusesAfterAbandonedCreation() {
         batch.SubmitAndWait();
         return std::string("a standalone batch was submitted");
     }, "a standalone command batch on the device whose batch was abandoned");
+    const auto deviceWaits = AgcDriver::VulkanDevice::DeviceIdleWaits();
     RequireRefused([&] {
         device->WaitIdle();
         return std::string("the wait returned");
     }, "a wait for the work of the device whose batch was abandoned");
+    if (AgcDriver::VulkanDevice::DeviceIdleWaits() != deviceWaits + 1) failures.push_back("a wait for the work of the device whose batch was abandoned did not wait for the device");
     return true;
 }
 

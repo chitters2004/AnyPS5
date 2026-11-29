@@ -306,6 +306,7 @@ public:
     };
     static PresentStatistics PresentCounts();
     static std::uint64_t FillCompletionSyncCount();
+    static std::uint64_t DeviceIdleWaits();
     struct PresyncStatistics {
         std::uint64_t checked, presyncs, keyChecks, keyWaits;
     };
