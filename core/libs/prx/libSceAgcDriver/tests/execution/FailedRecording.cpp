@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef APS5_AGC_ALLOCATION_COUNT
 #include "prx/libSceAgcDriver/tests/AllocationCounter.hpp"
@@ -534,6 +535,24 @@ private:
     std::atomic<bool> released{false};
 };
 
+void ShutdownAtTeardown(const Context& context) {
+    std::weak_ptr<HostBuffer> kept;
+    {
+        std::lock_guard gpu(Gpu());
+        Recorder recorder(context, true);
+        auto buffer = std::make_shared<HostBuffer>(context);
+        buffer->RecordFill(recorder.Commands());
+        recorder.Keep(buffer);
+        kept = buffer;
+        const int owner = 0;
+        const void* const owners[] = {&owner};
+        recorder.DeferDispatchBarrier(1, owners, {});
+        recorder.AfterRun([](Recorder&) { throw ProcessShutdown{}; });
+    }
+    Require(kept.expired(), "the batch whose run callback stopped the process outlived its recorder");
+    std::puts("a recorder whose teardown submit is stopped by a process shutdown finishes its teardown");
+}
+
 void TeardownWithBatchesOutstanding(const Context& context) {
     GpuHold hold(context);
     std::atomic<bool> destroyed{false};
@@ -725,6 +744,8 @@ int Run(std::string_view mode) {
         ReplacementAfterFailure(std::move(device));
     } else if (mode == "--submit-race") {
         SubmitRace(device);
+    } else if (mode == "--shutdown-at-teardown") {
+        ShutdownAtTeardown(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device));
     } else {
         const bool imports = !SkipWithoutSharedMemoryStores() && [&] {
             GuestBlock probe;
