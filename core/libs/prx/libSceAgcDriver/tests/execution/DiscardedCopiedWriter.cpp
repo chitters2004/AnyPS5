@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -155,7 +156,14 @@ public:
     }
 
     ~WatchedTarget() {
-        AgcDriver::Graphics::StorageTexture::FlushPending(Address(), bytes, nullptr, "test release");
+        try {
+            AgcDriver::Graphics::StorageTexture::FlushPending(Address(), bytes, nullptr, "test release");
+        } catch (const std::exception& error) {
+            if (std::string(error.what()).find("injected failure") == std::string::npos) {
+                std::fprintf(stderr, "discarded copied writer: the color target's release flush failed: %s\n", error.what());
+                std::_Exit(1);
+            }
+        }
         GuestAllocations::Mutation().Remove(block);
 #ifdef _WIN32
         if (watched) {
@@ -254,6 +262,16 @@ void Check(bool condition, const std::string& message) {
     std::_Exit(1);
 }
 
+void RequireRefused(const std::function<void()>& step, const std::string& what) {
+    std::string refusal;
+    try {
+        step();
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    Check(refusal.find("injected failure") != std::string::npos, "discarded copied writer: " + what + " was not refused with the discarded batch's failure ('" + refusal + "')");
+}
+
 void SetNoHostImport() {
 #ifdef _WIN32
     _putenv_s("APS5_NO_HOST_IMPORT", "1");
@@ -267,25 +285,25 @@ void SetNoHostImport() {
 int main() {
     try {
         SetNoHostImport();
-        const auto device = OpenVulkanTestDevice();
+        auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        const auto& context = device->graphicsContext();
+        const auto context = [&device] { return device->graphicsContext(); };
         const GuestBlock input;
         std::memset(input.Data(), 0, BlockBytes);
         const GuestBlock output;
         RecordDispatch(*device, input, output);
-        if (!AgcDriver::Graphics::AnyPendingCpuWrites(context)) {
+        if (!AgcDriver::Graphics::AnyPendingCpuWrites(context())) {
             device->WaitIdle();
             std::puts("skipped, the dispatch's stores were not copied");
             return VulkanTestSkipped;
         }
         device->WaitIdle();
-        Check(!AgcDriver::Graphics::AnyPendingCpuWrites(context), "discarded copied writer: a completed dispatch left its copied writer listed");
+        Check(!AgcDriver::Graphics::AnyPendingCpuWrites(context()), "discarded copied writer: a completed dispatch left its copied writer listed");
         Check(std::any_of(output.Data(), output.Data() + OutputBytes, [](std::uint8_t byte) { return byte != Fill; }), "discarded copied writer: the completed dispatch stored nothing");
         std::memset(output.Data(), Fill, BlockBytes);
         AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(1u);
         RecordDispatch(*device, input, output);
-        Check(AgcDriver::Graphics::AnyPendingCpuWrites(context), "discarded copied writer: the dispatch before the failed submit was not listed");
+        Check(AgcDriver::Graphics::AnyPendingCpuWrites(context()), "discarded copied writer: the dispatch before the failed submit was not listed");
         bool discarded = false;
         try {
             device->WaitIdle();
@@ -294,12 +312,12 @@ int main() {
         }
         AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(0u);
         Check(discarded, "discarded copied writer: the batch was not discarded");
-        Check(!AgcDriver::Graphics::AnyPendingCpuWrites(context), "discarded copied writer: a discarded dispatch left its copied writer listed");
+        Check(!AgcDriver::Graphics::AnyPendingCpuWrites(context()), "discarded copied writer: a discarded dispatch left its copied writer listed");
         Check(std::all_of(output.Data(), output.Data() + OutputBytes, [](std::uint8_t byte) { return byte == Fill; }), "discarded copied writer: a discarded dispatch stored into guest memory");
-        RecordDispatch(*device, input, output);
-        device->WaitIdle();
-        Check(!AgcDriver::Graphics::AnyPendingCpuWrites(context), "discarded copied writer: the dispatch after a discarded batch left its copied writer listed");
-        Check(std::any_of(output.Data(), output.Data() + OutputBytes, [](std::uint8_t byte) { return byte != Fill; }), "discarded copied writer: the dispatch after a discarded batch stored nothing");
+        RequireRefused([&] { RecordDispatch(*device, input, output); }, "a dispatch after a discarded batch");
+        device.reset();
+        device = OpenVulkanTestDevice();
+        Check(device != nullptr, "discarded copied writer: a new device did not open for the draw case");
         const WatchedTarget pixels;
         const GuestBlock vertices;
         std::memcpy(vertices.Data(), Triangle.data(), sizeof(Triangle));
@@ -326,12 +344,9 @@ int main() {
         AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(0u);
         Check(drawDiscarded, "discarded copied writer: the draw's batch was not discarded");
         Check(!DrawListed(), "discarded copied writer: a discarded draw left its copied writer listed");
-        Check(!AgcDriver::Graphics::AnyPendingCpuWrites(context), "discarded copied writer: a discarded draw left CPU writes pending");
+        Check(!AgcDriver::Graphics::AnyPendingCpuWrites(context()), "discarded copied writer: a discarded draw left CPU writes pending");
         Check(std::all_of(output.Data(), output.Data() + StoredBytes, [](std::uint8_t byte) { return byte == Fill; }), "discarded copied writer: a discarded draw stored into guest memory");
-        RecordDraw(*device, pixels, vertices, output);
-        device->WaitIdle();
-        Check(!DrawListed(), "discarded copied writer: the draw after a discarded batch left its copied writer listed");
-        Check(std::any_of(output.Data(), output.Data() + StoredBytes, [](std::uint8_t byte) { return byte != Fill; }), "discarded copied writer: the draw after a discarded batch stored nothing");
+        RequireRefused([&] { RecordDraw(*device, pixels, vertices, output); }, "a draw after a discarded batch");
         std::puts("discarded copied writer tests passed");
         return 0;
     } catch (const std::exception& error) {
