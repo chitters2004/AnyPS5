@@ -3310,11 +3310,11 @@ static void storeLabelWords(std::uint64_t address, std::span<const std::byte> so
         if (width == sizeof(std::uint64_t)) {
             std::uint64_t word = 0;
             std::memcpy(&word, source.data() + at, sizeof(word));
-            std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address + at)).store(word, std::memory_order_release);
+            std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address + at)).store(word, std::memory_order_relaxed);
         } else {
             std::uint32_t word = 0;
             std::memcpy(&word, source.data() + at, sizeof(word));
-            std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(address + at)).store(word, std::memory_order_release);
+            std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(address + at)).store(word, std::memory_order_relaxed);
         }
     }
 }
