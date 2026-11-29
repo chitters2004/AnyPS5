@@ -14825,6 +14825,16 @@ void discardedSampleTests(const Device& device) {
     std::cout << "Recorder discarded sample tests passed\n";
 }
 
+template<typename Condition>
+bool EventuallyTrue(Condition&& condition) {
+    for (int attempt = 0; attempt < 5000 && !condition(); ++attempt) {
+        GpuMutex().unlock();
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1); std::chrono::steady_clock::now() < until;) std::this_thread::yield();
+        GpuMutex().lock();
+    }
+    return condition();
+}
+
 void discardActionTests(const Device& device) {
     auto context = device.GetContext();
     Recorder recorder(context);
@@ -14869,6 +14879,80 @@ void discardActionTests(const Device& device) {
     recorder.Sync();
     Require(completed == 1 && discarded == 4, "a completed batch ran " + std::to_string(completed) + " completion actions and " + std::to_string(discarded - 4) + " discard actions");
     std::cout << "Recorder discard action tests passed\n";
+}
+
+void abandonedBatchTests(const Device& device) {
+    auto context = device.GetContext();
+    Recorder recorder(context);
+    CoverPass cover(context);
+    const auto injected = [](const std::string& message) { return message == "vkQueueSubmit recorder: injected failure"; };
+    std::vector<std::string> failures;
+    const auto requireRefused = [&](const std::function<void()>& step, const std::string& what) {
+        try {
+            step();
+        } catch (const std::exception& error) {
+            if (!injected(error.what())) failures.push_back(what + " threw '" + error.what() + "' instead of the abandoned batch's failure");
+            return;
+        }
+        failures.push_back(what + " was not refused after a batch was abandoned");
+    };
+    int olderCompleted = 0;
+    int abandonedCompleted = 0;
+    auto olderKept = std::make_shared<int>(0);
+    const std::weak_ptr<int> olderWatch = olderKept;
+    cover.Draw(recorder);
+    recorder.OnComplete([&] { ++olderCompleted; });
+    recorder.Keep(std::move(olderKept));
+    recorder.Submit();
+    std::optional<CommandBatch> earlier;
+    earlier.emplace(context);
+    cover.Draw(recorder);
+    recorder.OnComplete([&] { ++abandonedCompleted; });
+    std::string reentry = "not run";
+    recorder.OnDiscard([&] {
+        try {
+            static_cast<void>(recorder.Commands());
+            reentry = "recorded";
+        } catch (const std::exception& error) {
+            reentry = error.what();
+        }
+    });
+    Recorder::FailNextSubmitsForTest(1);
+    std::string message;
+    try {
+        recorder.Submit();
+    } catch (const std::exception& error) {
+        message = error.what();
+    }
+    Recorder::FailNextSubmitsForTest(0);
+    Require(injected(message), "the batch was submitted past an injected failure ('" + message + "')");
+    if (!injected(reentry)) failures.push_back("a discard action of the abandoned batch could record again (" + reentry + ")");
+    requireRefused([&] { static_cast<void>(recorder.Commands()); }, "a command buffer for new work");
+    requireRefused([&] { recorder.Keep(std::make_shared<int>(0)); }, "keeping an object for new work");
+    requireRefused([&] { static_cast<void>(recorder.AfterRecordedWork([] {})); }, "a completion after the recorded work");
+    requireRefused([&] { recorder.OnWriteComplete(0x1000, 16, [] {}); }, "a write completion");
+    const std::array<std::byte, 4> label{};
+    requireRefused([&] { recorder.AfterCompletions(0x1000, label, 1, 0, false); }, "a completion label");
+    requireRefused([&] { earlier->SubmitAndWait(); }, "a standalone batch made before the batch was abandoned");
+    earlier.reset();
+    requireRefused([&] { recorder.Submit(); }, "a submit");
+    requireRefused([&] { recorder.Sync(); }, "a sync");
+    recorder.FlushDeferredReleases();
+    static_cast<void>(EventuallyTrue([&] { return olderWatch.expired(); }));
+    if (!olderWatch.expired() || olderCompleted != 1) failures.push_back("the sync after an abandoned batch did not finish the batch submitted before it (" + std::to_string(olderCompleted) + " completions, kept object " + (olderWatch.expired() ? "released" : "still kept") + ")");
+    if (abandonedCompleted != 0) failures.push_back("the abandoned batch ran its completion");
+    requireRefused([&] {
+        CommandBatch batch(context);
+        batch.SubmitAndWait();
+    }, "a standalone batch on the abandoned batch's device");
+    Recorder healthy(context);
+    CoverPass next(context);
+    next.Draw(healthy);
+    healthy.Submit();
+    healthy.Sync();
+    for (const auto& failure : failures) std::cerr << "AGC graphics: abandoned batch: " << failure << '\n';
+    Require(failures.empty(), "a recorder kept working after one of its batches was abandoned");
+    std::cout << "Recorder abandoned batch tests passed\n";
 }
 
 void uncountedPassTests(const Device& device) {
@@ -17732,16 +17816,6 @@ void atomicViewTests(const Device& device, Recorder& recorder) {
         Require(atomic != VK_NULL_HANDLE && atomic == image->AtomicView(0, false), "atomic storage views are not reused");
         Require((atomic == image->View(0)) == (format == 20u), "only a 32_UINT storage image serves atomics through its own view");
     }
-}
-
-template<typename Condition>
-bool EventuallyTrue(Condition&& condition) {
-    for (int attempt = 0; attempt < 5000 && !condition(); ++attempt) {
-        GpuMutex().unlock();
-        for (const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1); std::chrono::steady_clock::now() < until;) std::this_thread::yield();
-        GpuMutex().lock();
-    }
-    return condition();
 }
 
 bool vertexTargetRangeTests(const Device& device, Recorder& recorder, bool imported) {
@@ -20912,6 +20986,7 @@ int main(int argc, char** argv) {
         sampleDumpTests(device, recorder);
         discardActionTests(device);
         discardedSampleTests(device);
+        abandonedBatchTests(device);
         copiedDirectOrderingTests(device, recorder);
         copiedWriteBackTests(device, recorder);
         gpu.unlock();
