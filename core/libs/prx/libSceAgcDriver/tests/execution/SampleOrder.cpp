@@ -25,6 +25,9 @@
 #include "SampleOrderTestReadStencil_spv.h"
 #include "SampleOrderTestRG32_spv.h"
 #include "SampleOrderTestRGBA32_spv.h"
+#ifdef APS5_AGC_ALLOCATION_COUNT
+#include "prx/libSceAgcDriver/tests/AllocationCounter.hpp"
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -34,6 +37,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -727,6 +731,7 @@ struct Pass {
     bool storesInvocations = false;
     std::function<void()> beforeReplay;
     bool buildsNoRecipe = false;
+    std::function<void()> beforeDraw;
 };
 
 void Draw(AgcDriver::VulkanDevice& device, const Context& context, const Pass& pass) {
@@ -816,6 +821,7 @@ void Draw(AgcDriver::VulkanDevice& device, const Context& context, const Pass& p
     shaders.push_back({ShaderStage::Fragment, &pixelResult, PixelPushOffset(vertexPush, target)});
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(pass.vertices->size()), 0, 1, 0, false};
     if (!pass.beforeReplay && !pass.buildsNoRecipe) {
+        if (pass.beforeDraw) pass.beforeDraw();
         AgcDriver::Graphics::Draw(context, state, draw, shaders);
         return;
     }
@@ -1509,6 +1515,203 @@ int RenderPassDepthLocations(AgcDriver::VulkanDevice& device) {
     return 0;
 }
 
+#ifdef APS5_AGC_ALLOCATION_COUNT
+enum class InjectedFailure { Unreached, Escaped, Absorbed };
+
+InjectedFailure DrawFailingAt(AgcDriver::VulkanDevice& device, const Context& context, Pass pass, std::size_t allocation, bool replay, bool held, std::string& reason) {
+    const auto arm = [&device, allocation] {
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            device.SubmitRecorded(true);
+        }
+        FailAllocationsAfter_nid_no_patch(allocation);
+    };
+    if (replay) pass.beforeReplay = arm;
+    else pass.beforeDraw = arm;
+    try {
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
+        if (held) gpu.lock();
+        Draw(device, context, pass);
+    } catch (...) {
+        const bool fired = !AllocationFailurePending_nid_no_patch();
+        StopAllocationFailures_nid_no_patch();
+        if (!fired) throw;
+        try {
+            throw;
+        } catch (const std::exception& error) {
+            reason = error.what();
+        } catch (...) {
+            reason = "a non-standard exception";
+        }
+        return InjectedFailure::Escaped;
+    }
+    const bool fired = !AllocationFailurePending_nid_no_patch();
+    StopAllocationFailures_nid_no_patch();
+    return fired ? InjectedFailure::Absorbed : InjectedFailure::Unreached;
+}
+
+struct FailedDrawDevice {
+    std::unique_ptr<AgcDriver::VulkanDevice> device;
+    Context context;
+    std::vector<Pass> setup;
+
+    void Open() {
+        device.reset();
+        device = OpenVulkanTestDevice();
+        Require(device != nullptr, "a new device did not open after a draw abandoned its batch");
+        context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        for (const auto& pass : setup) Draw(*device, context, pass);
+    }
+};
+
+std::size_t SweepAllocationFailures(FailedDrawDevice& fixture, const Pass& pass, bool replay, bool held, const std::string& what) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto prepare = [&] {
+        Draw(*fixture.device, fixture.context, pass);
+        Settle(*fixture.device);
+    };
+    prepare();
+    std::size_t escaped = 0;
+    std::size_t devices = 1;
+    for (std::size_t allocation = 0;; ++allocation) {
+        Require(allocation < (std::size_t{1} << 16), what + ": the draw never ran out of allocations to fail");
+        auto& recorder = *AgcDriver::Graphics::Recorder::Active();
+        const auto submitted = recorder.Submissions();
+        std::string reason;
+        const auto failure = DrawFailingAt(*fixture.device, fixture.context, pass, allocation, replay, held, reason);
+        if (failure == InjectedFailure::Unreached) break;
+        if (failure == InjectedFailure::Escaped) {
+            ++escaped;
+            const auto at = what + ": a draw whose allocation " + std::to_string(allocation) + " failed (" + reason + ")";
+            Require(!recorder.Recording(), at + " left a batch open");
+            std::string refusal;
+            try {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                recorder.Sync();
+            } catch (const std::exception& error) {
+                refusal = error.what();
+            }
+            Require(recorder.Submissions() == submitted, at + " submitted a batch");
+            if (recorder.Failure() != nullptr) {
+                Require(!refusal.empty(), at + " abandoned its batch, but a sync after it was not refused");
+                fixture.Open();
+                ++devices;
+                prepare();
+                continue;
+            }
+            Require(refusal.empty(), at + " kept its recorder, but a sync after it threw '" + refusal + "'");
+        }
+        Settle(*fixture.device);
+    }
+    Require(escaped != 0, what + ": no failed allocation reached the caller");
+    const auto spent = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::printf("%s, %s: %zu injected allocation failures reached the caller, none left a batch open or submitted one, %zu devices (%.2f s)\n", what.c_str(), held ? "under the GPU mutex" : "outside the GPU mutex", escaped, devices, spent);
+    return escaped;
+}
+
+void RefusedDrawKeepsBatch(AgcDriver::VulkanDevice& device, const Context& context, const Pass& earlier, Pass refused) {
+    auto& recorder = *AgcDriver::Graphics::Recorder::Active();
+    Settle(device);
+    Draw(device, context, earlier);
+    Require(recorder.Recording(), "the earlier draw left no open batch");
+    const auto submitted = recorder.Submissions();
+    refused.beforeDraw = [] { FailAllocationsAfter_nid_no_patch(0); };
+    bool escaped = false;
+    try {
+        Draw(device, context, refused);
+    } catch (const std::bad_alloc&) {
+        escaped = true;
+    }
+    StopAllocationFailures_nid_no_patch();
+    Require(escaped, "a draw whose first allocation failed did not throw");
+    Require(recorder.Recording(), "a draw refused before recording discarded the open batch");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder.Sync();
+    }
+    Require(recorder.Submissions() == submitted + 1, "the batch a refused draw left open was not submitted");
+    refused.beforeDraw = {};
+    Draw(device, context, refused);
+    Settle(device);
+    std::puts("a draw refused before it records leaves the open batch, with the earlier draw, usable");
+}
+
+int FailedDraws(std::unique_ptr<AgcDriver::VulkanDevice> opened) {
+    FailedDrawDevice fixture{std::move(opened), {}, {}};
+    fixture.context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*fixture.device);
+    auto& device = *fixture.device;
+    const auto& context = fixture.context;
+    std::optional<std::uint32_t> samples;
+    for (const std::uint32_t count : {4u, 2u, 8u}) {
+        if ((context.limits.framebufferDepthSampleCounts & count) != 0u && (context.limits.framebufferNoAttachmentsSampleCounts & count) != 0u) {
+            samples = count;
+            break;
+        }
+    }
+    if (!samples) {
+        std::printf("skipped, the device has no multisampled depth targets\n");
+        return VulkanTestSkipped;
+    }
+    const auto order = OrderFor(*samples);
+    Require(AgcDriver::Graphics::ReordersSamples(order), "the test's sample order keeps the host's order");
+    const auto back = Screen(0.25f), middle = Screen(0.5f);
+    AgcDriver::Graphics::DepthTarget depth{reinterpret_cast<std::uintptr_t>(DepthMemory.data()) + 256u * 1024u * 8u, 0u, {RemapWidth, RemapHeight}, VK_FORMAT_D32_SFLOAT, 0.0f, 0};
+    depth.samples = *samples;
+    Pass reset;
+    reset.vertices = &back;
+    reset.code = NullExportCode;
+    reset.samples = *samples;
+    reset.depth = depth;
+    reset.depthWrite = true;
+    Draw(device, context, reset);
+    Pass reordered = reset;
+    reordered.vertices = &middle;
+    reordered.code = MaskCode(0u, 1u);
+    reordered.shaderControl = 0x100u;
+    reordered.order = order;
+    RefusedDrawKeepsBatch(device, context, reset, reordered);
+    fixture.setup = {reset};
+    SweepAllocationFailures(fixture, reordered, false, false, std::to_string(*samples) + "x depth draw in the guest's sample order");
+    SweepAllocationFailures(fixture, reordered, false, true, std::to_string(*samples) + "x depth draw in the guest's sample order");
+    if (std::getenv("APS5_DRAW_TRANSITIONS") != nullptr) {
+        std::printf("a draw replayed from its recipe is not failed: draws recorded with APS5_DRAW_TRANSITIONS build no recipe\n");
+        return 0;
+    }
+    constexpr std::uint32_t locatedSamples = 2u;
+    if ((context.sampleLocationSampleCounts & locatedSamples) == 0u || !AgcDriver::Graphics::SampleLocationsCompatibleDepth(context, VK_FORMAT_D32_SFLOAT, locatedSamples) || !DepthSampleable(context, VK_FORMAT_D32_SFLOAT, locatedSamples) || !AgcDriver::Graphics::DrawRecipes()) {
+        std::printf("a draw replayed from its recipe is not failed: the device has no sampleable 2x depth at custom sample locations, or draw recipes are off\n");
+        return 0;
+    }
+    AgcDriver::Graphics::DepthTarget located{reinterpret_cast<std::uintptr_t>(DepthMemory.data()) + 256u * 1024u * 9u, 0u, ReferenceExtent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    located.samples = locatedSamples;
+    const Vertices clear = Screen(ClearDepth);
+    Pass clearPass;
+    clearPass.vertices = &clear;
+    clearPass.code = NullExportCode;
+    clearPass.samples = locatedSamples;
+    clearPass.extent = ReferenceExtent;
+    clearPass.depth = located;
+    clearPass.depthWrite = true;
+    clearPass.locations = UniformLocations(VillageLocations, 0u);
+    auto slopes = clearPass;
+    slopes.vertices = &Slopes;
+    auto& vertexBlock = NewBlock(Slopes.size() * sizeof(Slopes[0]));
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(vertexBlock.Address())), Slopes.data(), Slopes.size() * sizeof(Slopes[0]));
+    slopes.vertexMemory = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(vertexBlock.Address()));
+    slopes.beforeReplay = [] {};
+    Draw(*fixture.device, fixture.context, clearPass);
+    fixture.setup = {clearPass};
+    SweepAllocationFailures(fixture, slopes, true, false, "2x depth draw at custom sample locations replayed from its recipe");
+    SweepAllocationFailures(fixture, slopes, true, true, "2x depth draw at custom sample locations replayed from its recipe");
+    return 0;
+}
+#else
+int FailedDraws(std::unique_ptr<AgcDriver::VulkanDevice>) {
+    std::printf("skipped, this build cannot fail allocations inside the driver\n");
+    return VulkanTestSkipped;
+}
+#endif
+
 int Bench(AgcDriver::VulkanDevice& device, VkExtent2D extent, std::uint32_t samples, std::uint32_t frames) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if ((context.limits.framebufferColorSampleCounts & samples) == 0u || (context.limits.framebufferDepthSampleCounts & samples) == 0u) {
@@ -1594,11 +1797,12 @@ int Bench(AgcDriver::VulkanDevice& device, VkExtent2D extent, std::uint32_t samp
 int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc > 1 ? std::string_view(argv[1]) : std::string_view();
-        const auto device = OpenVulkanTestDevice();
+        auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (mode == "--grid-reference") return GridReference(*device);
         if (mode == "--recipe-depth-locations") return RecipeDepthLocations(*device);
         if (mode == "--render-pass-depth-locations") return RenderPassDepthLocations(*device);
+        if (mode == "--failed-draw") return FailedDraws(std::move(device));
         if (mode == "--bench") {
             VkExtent2D extent{1920u, 2160u};
             if (argc > 2) Require(std::sscanf(argv[2], "%ux%u", &extent.width, &extent.height) == 2, "--bench takes WIDTHxHEIGHT");
