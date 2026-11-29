@@ -509,6 +509,33 @@ void FailedSubmitSync(Mode mode) {
     ExpectNoLeaks(mode);
 }
 
+void FailedSubmitAndWait(Mode mode) {
+    Begin(mode);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        const auto recorder = Make(mode);
+        Batch(*recorder, 0);
+        recorder->NotePendingWrite(Address(1), Length);
+        mock.submitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        mock.waitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        mock.idleResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+        std::string reported;
+        try {
+            recorder->Sync();
+        } catch (const std::exception& error) {
+            reported = error.what();
+        }
+        mock.submitResult = VK_SUCCESS;
+        mock.waitResult = VK_SUCCESS;
+        mock.idleResult = VK_SUCCESS;
+        Expect(mode, reported.find("vkQueueSubmit recorder") != std::string::npos, "a sync whose submit and wait both failed reported '" + reported + "', not the submit's failure");
+        Expect(mode, recorder->InFlightBatches() == 1 && !Settled(*recorder, 0), "a sync whose submit and wait both failed did not keep the batch no wait proved complete");
+        recorder->Sync();
+        Expect(mode, recorder->Idle() && Settled(*recorder, 0), "a sync after the failed submit and wait left the batch in flight");
+    }
+    ExpectNoLeaks(mode);
+}
+
 void FailedWait(Mode mode, VkResult result, VkResult idle = VK_SUCCESS) {
     Begin(mode);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -709,6 +736,7 @@ int main() {
             LockedSyncThrough(mode);
             SubmitFailure(mode);
             FailedSubmitSync(mode);
+            FailedSubmitAndWait(mode);
             FailedWait(mode, VK_ERROR_DEVICE_LOST);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
             FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY);
