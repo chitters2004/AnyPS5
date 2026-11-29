@@ -3325,7 +3325,7 @@ static void storeGuestBytes(std::uint64_t address, std::span<const std::byte> so
 
 static void copyOwnBytes(std::uint64_t address, std::span<const std::byte> source) {
 #ifndef _WIN32
-    if (!WritePublishesLabels(address, source.size()) && GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() && GuestArena::GuestArenaWriteSharedBacking_nid_no_patch(address, source.data(), source.size())) return;
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() && GuestArena::GuestArenaWriteSharedBacking_nid_no_patch(address, source.data(), source.size())) return;
 #endif
     storeGuestBytes(address, source);
 }
