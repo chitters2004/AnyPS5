@@ -2996,6 +2996,10 @@ void VulkanDevice::startJournalReplay() {
 
 VulkanDevice::~VulkanDevice() = default;
 
+void VulkanDevice::ReportFailure(std::exception_ptr error) noexcept {
+    if (state->recorder) state->recorder->ReportFailure(std::move(error));
+}
+
 VkPipelineCreateFlags VulkanDevice::computePipelineFlags() const {
     return (graphicsContext().pipelineExecutableInfo ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0) | VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
 }
