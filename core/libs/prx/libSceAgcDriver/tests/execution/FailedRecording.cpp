@@ -494,6 +494,91 @@ void RenderPassEscape(const Context& context) {
     std::puts("an exception after a hold queued work after or extended the open render pass abandons the batch");
 }
 
+void RecordOutside(Recorder& recorder, const std::shared_ptr<HostBuffer>& buffer) {
+    buffer->RecordFill(recorder.Commands());
+    recorder.Keep(buffer);
+}
+
+void LaterCallbacksAfterFailure(const Context& context) {
+    const int owner = 0;
+    const void* const owners[] = {&owner};
+    {
+        Recorder recorder(context, true);
+        auto buffer = std::make_shared<HostBuffer>(context);
+        bool later = false;
+        std::uint64_t submitted = 0;
+        const auto reason = Escape([&] {
+            std::lock_guard gpu(Gpu());
+            buffer->RecordFill(recorder.Commands());
+            recorder.Keep(buffer);
+            submitted = recorder.Submissions();
+            recorder.DeferDispatchBarrier(1, owners, {});
+            recorder.AfterRun([](Recorder&) { throw std::runtime_error("injected first after-run failure"); });
+            recorder.AfterRun([&later](Recorder&) { later = true; });
+            recorder.Submit();
+        });
+        Require(reason == "injected first after-run failure", "the submit whose first run callback failed threw '" + reason + "'");
+        Require(!later, "a run callback ran after an earlier one failed");
+        RequireRefused([&] { SyncLocked(recorder); }, "injected first after-run failure", "a sync after the batch whose first run callback failed");
+        WaitIdle(context);
+        Require(recorder.Submissions() == submitted && buffer->First() == 0, "the batch whose first run callback failed was submitted");
+    }
+    if (!context.graphicsPipelineLibrary) {
+        std::puts("a run callback that fails stops the later ones and abandons its batch first; the render pass case needs dynamic rendering");
+        return;
+    }
+    {
+        Recorder recorder(context, true);
+        auto buffer = std::make_shared<HostBuffer>(context);
+        bool later = false;
+        std::uint64_t submitted = 0;
+        const auto reason = Escape([&] {
+            std::lock_guard gpu(Gpu());
+            buffer->RecordFill(recorder.Commands());
+            recorder.Keep(buffer);
+            submitted = recorder.Submissions();
+            const auto start = recorder.StartDrawPass(1, false, false, {});
+            VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            rendering.renderArea.extent = {16, 16};
+            rendering.layerCount = 1;
+            context.Function<PFN_vkCmdBeginRenderingKHR>("vkCmdBeginRenderingKHR")(start.commands, &rendering);
+            recorder.LeaveRenderPassOpen(1, Recorder::NoTiming, false, {});
+            recorder.AfterRenderPass([](Recorder&) { throw std::runtime_error("injected first after-pass failure"); });
+            recorder.AfterRenderPass([&later](Recorder&) { later = true; });
+            recorder.Submit();
+        });
+        Require(reason == "injected first after-pass failure", "the submit whose first pass callback failed threw '" + reason + "'");
+        Require(!later, "a render pass callback ran after an earlier one failed");
+        RequireRefused([&] { SyncLocked(recorder); }, "injected first after-pass failure", "a sync after the batch whose first pass callback failed");
+        WaitIdle(context);
+        Require(recorder.Submissions() == submitted && buffer->First() == 0, "the batch whose first pass callback failed was submitted");
+    }
+    std::puts("a run or render pass callback that fails stops the later ones and abandons its batch first");
+}
+
+#ifdef APS5_AGC_ALLOCATION_COUNT
+void UnwoundWithoutAllocation(const Context& context) {
+    Recorder recorder(context, true);
+    auto buffer = std::make_shared<HostBuffer>(context);
+    SyncLocked(recorder);
+    const auto submitted = recorder.Submissions();
+    struct FailNextAllocation {
+        ~FailNextAllocation() { FailAllocationsAfter_nid_no_patch(0); }
+    };
+    const auto reason = Escape([&] {
+        std::lock_guard gpu(Gpu());
+        RecordOutside(recorder, buffer);
+        const FailNextAllocation failing;
+        throw std::runtime_error("injected escape");
+    });
+    const bool reached = !AllocationFailurePending_nid_no_patch();
+    StopAllocationFailures_nid_no_patch();
+    Require(!reached, "abandoning the batch an exception left the GPU mutex through allocated");
+    ExpectAbandoned(context, recorder, submitted, *buffer, reason, "injected escape", "a batch abandoned while every allocation fails");
+    std::puts("an exception that leaves the GPU mutex abandons its batch without allocating");
+}
+#endif
+
 class GpuHold {
 public:
     explicit GpuHold(const Context& context) : context(context) {
@@ -758,6 +843,10 @@ int Run(std::string_view mode) {
             check("joined run", [&] { JoinedRunEscape(context); });
             check("store run", [&] { StoreRunEscape(context); });
             if (context.graphicsPipelineLibrary) check("render pass", [&] { RenderPassEscape(context); });
+            check("later callbacks", [&] { LaterCallbacksAfterFailure(context); });
+#ifdef APS5_AGC_ALLOCATION_COUNT
+            check("unwound without allocation", [&] { UnwoundWithoutAllocation(context); });
+#endif
             device->WaitIdle();
         }
         DriverTestAccess::UseDevice(nullptr);
