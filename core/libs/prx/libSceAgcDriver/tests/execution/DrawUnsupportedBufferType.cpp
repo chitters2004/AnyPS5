@@ -33,7 +33,7 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
-void Draw(const std::array<std::uint32_t, 4>& descriptor, std::uint32_t* label = nullptr) {
+void Draw(const std::array<std::uint32_t, 4>& descriptor, std::uint32_t* label = nullptr, std::uint32_t* before = nullptr) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
@@ -63,6 +63,10 @@ void Draw(const std::array<std::uint32_t, 4>& descriptor, std::uint32_t* label =
         {0x00c, descriptor[0]}, {0x00d, descriptor[1]}, {0x00e, descriptor[2]}, {0x00f, descriptor[3]},
     };
     std::vector<std::uint32_t> commands;
+    if (before != nullptr) {
+        const auto address = reinterpret_cast<std::uintptr_t>(before);
+        Append(commands, 0x37, {0x00100200u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 5u});
+    }
     Append(commands, 0x79, {0x242, 4});
     for (const auto& [offset, value] : context) Append(commands, 0x69, {offset, value});
     for (const auto& [offset, value] : shader) Append(commands, 0x76, {offset, value});
@@ -103,9 +107,12 @@ void SkipsRefusedDraw() {
     const auto address = reinterpret_cast<std::uintptr_t>(Source.data());
     const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), sizeof(Source), 0xa1b00facu};
     alignas(8) static std::uint32_t label = 0;
+    alignas(8) static std::uint32_t before = 0;
     for (int submission = 0; submission < 2; ++submission) {
         label = 0;
-        Draw(descriptor, &label);
+        before = 0;
+        Draw(descriptor, &label, &before);
+        Require(before == 5u, "the packet before a skipped refused draw was not executed");
         Require(label == 7u, "the packet after a skipped refused draw was not executed");
     }
     for (const auto byte : Pixels) Require(byte == std::byte{0}, "a skipped refused draw wrote its color target");

@@ -44,6 +44,14 @@ struct VulkanDeviceTestAccess {
 
 }
 
+namespace AgcDriver::Graphics {
+
+struct RecorderTestAccess {
+    static std::exception_ptr UnwoundFailure(const Recorder& recorder) { return recorder.unwoundFailure; }
+};
+
+}
+
 namespace AgcDriver::DriverDetail {
 
 struct DriverTestAccess {
@@ -759,6 +767,7 @@ void UnwoundWithoutAllocation(const Context& context) {
     const bool reached = !AllocationFailurePending_nid_no_patch();
     StopAllocationFailures_nid_no_patch();
     Require(!reached, "abandoning the batch an exception left the GPU mutex through allocated");
+    Require(recorder.Failure() == AgcDriver::Graphics::RecorderTestAccess::UnwoundFailure(recorder), "the batch an exception left the GPU mutex through was abandoned with a failure built while it unwound");
     ExpectAbandoned(context, recorder, submitted, *buffer, reason, "injected escape", "a batch abandoned while every allocation fails");
     std::puts("an exception that leaves the GPU mutex abandons its batch without allocating");
 }
