@@ -1305,6 +1305,11 @@ bool alive(PipelineStore::Entry& entry, const Context& context) {
     return context.bufferPool == nullptr || entry.pool.lock() == context.bufferPool;
 }
 
+bool gone(PipelineStore::Entry& entry, const Context& context) {
+    if (entry.device == context.device) return !alive(entry, context);
+    return entry.tracksPool && entry.pool.expired();
+}
+
 // Drops an entry of a device that is gone: its objects went with the device, so they are forgotten,
 // not destroyed.
 std::list<PipelineStore::Entry>::iterator abandon(PipelineStore& store, std::list<PipelineStore::Entry>::iterator it) {
@@ -1441,10 +1446,8 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             ++store.totals.uncached;
             return pipeline;
         }
-        // Entries of another device belong to one the driver replaced (it does so under the GpuMutex
-        // before any draw reaches the new device), whose objects went with it: forget them.
         for (auto it = store.entries.begin(); it != store.entries.end();) {
-            it = alive(*it, context) ? std::next(it) : abandon(store, it);
+            it = gone(*it, context) ? abandon(store, it) : std::next(it);
         }
         // A replayed pipeline enters at the least recently used end and never displaces a draw's:
         // the title's own pipelines evict it first, and a full store takes none.
