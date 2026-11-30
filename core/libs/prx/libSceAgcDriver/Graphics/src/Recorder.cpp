@@ -4268,11 +4268,9 @@ bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel
     GuestMemory::ForgetKnownZero(address, bytes);
     ensureOpen();
     const auto end = address + bytes;
-    open->writes.emplace_back(address, end);
-    open->writeNotes.push_back(++writeNoteCount);
+    open->AddWrite(address, end, writeNoteCount + 1, static_cast<std::int16_t>(value), word);
+    ++writeNoteCount;
     if (published != nullptr && !SnapshotCovers(published.get(), address, end)) published = nullptr;
-    open->writeValues.push_back(static_cast<std::int16_t>(value));
-    open->writeWords.push_back(word);
     if (!ownLabel) markOverwritten(address, end);
     // A poller waiting on this range learns that the open batch may now hold its producer.
     if (activeRecorder == this) writeGeneration.fetch_add(1, std::memory_order_release);
@@ -4298,11 +4296,9 @@ void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t byte
     // An in-flight batch: its range joins the snapshot at once (the completion that stores it runs
     // when the batch finishes, and the hook must sync for a CPU read until then). The generation
     // moves as well, so a poller re-consults the label table for a completion label.
-    batch.writes.emplace_back(address, address + bytes);
-    batch.writeNotes.push_back(++writeNoteCount);
+    batch.AddWrite(address, address + bytes, writeNoteCount + 1, -1, -1);
+    ++writeNoteCount;
     if (published != nullptr && !SnapshotCovers(published.get(), address, address + bytes)) published = nullptr;
-    batch.writeValues.push_back(-1);
-    batch.writeWords.push_back(-1);
     if (!ownLabel) markOverwritten(address, address + bytes);
     if (activeRecorder == this) writeGeneration.fetch_add(1, std::memory_order_release);
     if (!SnapshotCovers(address, address + bytes)) {
