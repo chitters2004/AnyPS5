@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include <array>
 #include <atomic>
@@ -20,6 +21,16 @@
 #include <thread>
 
 namespace AgcDriver::DriverDetail {
+
+void RefuseCompilePending(const char* what) {
+    Graphics::Recorder::SettleHold();
+    throw DrawCompilePending(what);
+}
+
+void RefuseDraw(std::uint64_t address, const std::string& what) {
+    Graphics::Recorder::SettleHold();
+    throw RefusedDraw(address, what);
+}
 
 double TraceMs() {
     static const auto origin = std::chrono::steady_clock::now();

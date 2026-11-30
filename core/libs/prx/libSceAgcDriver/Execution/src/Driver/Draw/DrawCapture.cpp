@@ -154,7 +154,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeInBackground
     AwaitBackgroundJob(job->mutex, job->finished, job->waited);
     {
         std::lock_guard lock(job->mutex);
-        if (!job->finished) throw DrawCompilePending("the draw's shader is still being specialized in the background");
+        if (!job->finished) RefuseCompilePending("the draw's shader is still being specialized in the background");
     }
     {
         std::lock_guard lock(pending.mutex);
@@ -300,8 +300,8 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
 } catch (const DrawCompilePending&) {
     throw;
 } catch (const std::exception& error) {
-    if (!SkipRefusedDraws()) throw;
-    throw RefusedDraw(programs[i].binary.codeAddress, error.what());
+    if (const auto* recorder = Graphics::Recorder::Active(); !SkipRefusedDraws() || (recorder != nullptr && recorder->Failure() != nullptr)) throw;
+    RefuseDraw(programs[i].binary.codeAddress, error.what());
 }
 
 void Driver::recordStageDataPositions(DispatchVariant& variant, const ShaderRecompiler::ResourceCapture& capture, const std::vector<Graphics::DecodeRead>& decodeReads) {

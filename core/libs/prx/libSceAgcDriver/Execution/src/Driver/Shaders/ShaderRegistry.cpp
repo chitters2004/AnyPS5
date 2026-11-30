@@ -1707,7 +1707,7 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareInBackground(const 
     AwaitBackgroundJob(job->mutex, job->finished, job->waited);
     {
         std::lock_guard lock(job->mutex);
-        if (!job->finished) throw DrawCompilePending("the draw's shader is still being prepared in the background");
+        if (!job->finished) RefuseCompilePending("the draw's shader is still being prepared in the background");
     }
     {
         std::lock_guard lock(pending.mutex);

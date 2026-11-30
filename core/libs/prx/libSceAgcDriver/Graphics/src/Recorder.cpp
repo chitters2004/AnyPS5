@@ -5184,6 +5184,15 @@ bool Recorder::Operation::Failed() noexcept {
     return true;
 }
 
+void Recorder::SettleHold() noexcept {
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) return;
+    const auto hold = GuestMemory::GpuMutex().Hold();
+    std::lock_guard lock(liveRecordersMutex);
+    for (auto* recorder : liveRecorders) {
+        if (recorder->changedHold == hold) recorder->settledChanges = recorder->batchChanges;
+    }
+}
+
 void Recorder::ReportFailure(std::exception_ptr error) noexcept {
     std::lock_guard lock(failureMutex);
     if (failure == nullptr) failure = std::move(error);

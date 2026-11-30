@@ -382,9 +382,12 @@ public:
     void ReportFailure(std::exception_ptr error) noexcept;
     std::exception_ptr Failure() const;
     static void RefuseOnFailedDevice(VkDevice device);
+    static void SettleHold() noexcept;
     class Operation {
     public:
         explicit Operation(Recorder* recorder) noexcept : recorder(recorder), entry(recorder != nullptr ? recorder->batchChanges : 0) {}
+        Operation(const Operation&) = delete;
+        Operation& operator=(const Operation&) = delete;
         void Finished() noexcept;
         bool Failed() noexcept;
 

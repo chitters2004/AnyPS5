@@ -28,6 +28,9 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+[[noreturn]] void RefuseCompilePending(const char* what);
+[[noreturn]] void RefuseDraw(std::uint64_t address, const std::string& what);
+
 bool SkipRefusedDraws();
 bool AsyncDrawCompile();
 std::size_t AsyncComputePipelineWords();
