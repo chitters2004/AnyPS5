@@ -1518,11 +1518,12 @@ int RenderPassDepthLocations(AgcDriver::VulkanDevice& device) {
 #ifdef APS5_AGC_ALLOCATION_COUNT
 enum class InjectedFailure { Unreached, Escaped, Absorbed };
 
-InjectedFailure DrawFailingAt(AgcDriver::VulkanDevice& device, const Context& context, Pass pass, std::size_t allocation, bool replay, bool held, std::string& reason) {
-    const auto arm = [&device, allocation] {
+InjectedFailure DrawFailingAt(AgcDriver::VulkanDevice& device, const Context& context, Pass pass, std::size_t allocation, bool replay, bool held, std::string& reason, std::uint64_t& submitted) {
+    const auto arm = [&device, &submitted, allocation] {
         {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             device.SubmitRecorded(true);
+            submitted = AgcDriver::Graphics::Recorder::Active()->Submissions();
         }
         FailAllocationsAfter_nid_no_patch(allocation);
     };
@@ -1577,9 +1578,9 @@ std::size_t SweepAllocationFailures(FailedDrawDevice& fixture, const Pass& pass,
     for (std::size_t allocation = 0;; ++allocation) {
         Require(allocation < (std::size_t{1} << 16), what + ": the draw never ran out of allocations to fail");
         auto& recorder = *AgcDriver::Graphics::Recorder::Active();
-        const auto submitted = recorder.Submissions();
+        auto submitted = recorder.Submissions();
         std::string reason;
-        const auto failure = DrawFailingAt(*fixture.device, fixture.context, pass, allocation, replay, held, reason);
+        const auto failure = DrawFailingAt(*fixture.device, fixture.context, pass, allocation, replay, held, reason, submitted);
         if (failure == InjectedFailure::Unreached) break;
         if (failure == InjectedFailure::Escaped) {
             ++escaped;

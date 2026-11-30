@@ -984,7 +984,7 @@ private:
     std::uint8_t* block = nullptr;
 };
 
-void RequireHullBdaReads(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target) {
+void RequireHullBdaReads(std::unique_ptr<AgcDriver::VulkanDevice>& device, const ShaderRecompiler::SpirvTarget& target) {
     GuestBlock guest;
     const float scale = 1.0f;
     std::memcpy(guest.Data(), &scale, sizeof(scale));
@@ -992,10 +992,10 @@ void RequireHullBdaReads(AgcDriver::VulkanDevice& device, const ShaderRecompiler
         HullUserData[6] = static_cast<std::uint32_t>(value);
         HullUserData[7] = static_cast<std::uint32_t>(value >> 32u);
     };
-    const bool llvmpipe = device.DeviceName().starts_with("llvmpipe");
+    const bool llvmpipe = device->DeviceName().starts_with("llvmpipe");
     for (const auto& [hull, program] : {std::pair{std::span<const std::uint32_t>(HullBdaScale), std::string("hull program scaling its levels by a BDA read after s_barrier")}, std::pair{std::span<const std::uint32_t>(HullBdaScaleWithoutBarrier), std::string("hull program scaling its levels by a BDA read without s_barrier")}}) {
         address(guest.Address());
-        RequirePatches(device, target, hull, program);
+        RequirePatches(*device, target, hull, program);
         if (llvmpipe) {
             std::puts(("skipped the unmapped read of the " + program + ": llvmpipe runs tessellation-control loads that the check of the unmapped address skips").c_str());
             continue;
@@ -1010,12 +1010,21 @@ void RequireHullBdaReads(AgcDriver::VulkanDevice& device, const ShaderRecompiler
         };
         std::string failure;
         try {
-            Draw(device, stages, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+            Draw(*device, stages, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE);
         } catch (const std::exception& error) {
             failure = error.what();
         }
-        device.WaitIdle();
         Require(failure.find("BDA access failed") != std::string::npos && failure.find("stage=7 reason=1") != std::string::npos, program + ": the unmapped read was reported as \"" + failure + "\", not as a tessellation-control BDA fault");
+        std::string later;
+        try {
+            device->WaitIdle();
+        } catch (const std::exception& error) {
+            later = error.what();
+        }
+        Require(later == failure, program + ": a device wait after the faulted draw reported \"" + later + "\"");
+        device.reset();
+        device = OpenVulkanTestDevice();
+        Require(device != nullptr, program + ": a new device did not open after the faulted draw");
     }
     address(0u);
 }
@@ -1279,7 +1288,7 @@ int main(int argc, char** argv) {
         RequirePatchConstants(*device, target);
         RequireRelativePatches(*device, target);
         RequireInstancedRelativePatches(*device, target);
-        RequireHullBdaReads(*device, target);
+        RequireHullBdaReads(device, target);
         RequireCompareBranches(target);
         device.reset();
         RequireRegisteredMergedStages();

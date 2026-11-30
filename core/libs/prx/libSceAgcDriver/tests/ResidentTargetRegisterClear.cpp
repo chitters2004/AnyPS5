@@ -112,7 +112,15 @@ void wideRegisterClear(AgcDriver::VulkanDevice& device) {
     try {
         draw(device, color);
     } catch (const std::exception& error) {
-        Require(std::string(error.what()).find("the DCC register clear of a texel over 64 bits is not modeled") != std::string::npos, what + ": refused with " + error.what());
+        const std::string refusal = error.what();
+        Require(refusal.find("the DCC register clear of a texel over 64 bits is not modeled") != std::string::npos, what + ": refused with " + refusal);
+        std::string later;
+        try {
+            device.WaitIdle();
+        } catch (const std::exception& failure) {
+            later = failure.what();
+        }
+        Require(later == refusal, what + ": a device wait after the refused draw abandoned its batch reported '" + later + "'");
         return;
     }
     throw std::runtime_error(what + ": drew into the resident image whose register clear was not materialized; " + std::to_string(staleTexels(device, color)) + " texels outside the draw kept their stale value");
@@ -136,7 +144,6 @@ int main() {
             mutation.Add(Keys.data(), Keys.size(), true, true, true);
         }
         wideRegisterClear(*device);
-        device->WaitIdle();
         device.reset();
         {
             GuestAllocations::Mutation mutation;

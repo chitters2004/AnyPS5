@@ -769,7 +769,17 @@ void DccSrgbClearTests(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
     }
 }
 
-void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
+void ReopenAfterAbandonedBatch(std::unique_ptr<AgcDriver::VulkanDevice>& device, AgcDriver::Graphics::Context* context = nullptr) {
+    const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    if (recorder == nullptr || recorder->Failure() == nullptr) return;
+    if (context != nullptr) *context = AgcDriver::Graphics::Context{};
+    device.reset();
+    device = OpenVulkanTestDevice();
+    Require(device != nullptr, "a new device did not open after a refusal abandoned its batch");
+    if (context != nullptr) *context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+}
+
+void DccFastClearTests(std::unique_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t selectedSamples) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
     const auto expectRange = [](std::string_view message, const char* plane, std::uint64_t address, std::size_t bytes, std::uint32_t samples) {
         char detail[160];
@@ -778,13 +788,13 @@ void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSa
     };
     std::vector<std::unique_ptr<Block>> blocks;
     struct ClearTargets {
-        AgcDriver::VulkanDevice& device;
+        std::unique_ptr<AgcDriver::VulkanDevice>& device;
         ~ClearTargets() {
             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-            device.SubmitRecorded(true);
-            device.WaitIdle();
-            AgcDriver::Graphics::ClearMultisampleTargets(device.Device());
-            AgcDriver::Graphics::ClearCachedTextures(device.Device());
+            device->SubmitRecorded(true);
+            device->WaitIdle();
+            AgcDriver::Graphics::ClearMultisampleTargets(device->Device());
+            AgcDriver::Graphics::ClearCachedTextures(device->Device());
         }
     } clearTargets{device};
     for (const auto samples : {2u, 4u, 8u}) {
@@ -818,12 +828,12 @@ void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSa
                     for (std::uint32_t channel = 0; channel < 4; ++channel) initial[channel] = channel == (alphaOnMsb ? 3u : 0u) ? static_cast<float>(alphaOne) : static_cast<float>(colorOne);
                     if (code == 0x20u) initial = {0.125f, 0.5f, 0.75f, 1.0f};
                     const Color written{0.25f, 0.25f, 0.25f, 0.25f};
-                    if (cmaskMode != 0) device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {target}});
-                    Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+                    if (cmaskMode != 0) device->ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {target}});
+                    Draw(*device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
                     if (cmaskMode != 0) {
                         auto recolored = target;
                         recolored.clearWords = {0x3c003c00u, 0x3c003c00u};
-                        device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {recolored}});
+                        device->ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {recolored}});
                     }
                     blocks.push_back(std::make_unique<Block>(layout.Bytes()));
                     auto& resolved = *blocks.back();
@@ -832,8 +842,8 @@ void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSa
                     pass.mode = AgcDriver::Graphics::ColorMetadataPass::Mode::Resolve;
                     pass.source = target;
                     pass.targets = {DecodeTarget(resolved)};
-                    device.ColorMetadataPass(pass);
-                    const auto stored = ReadBack(device, resolved);
+                    device->ColorMetadataPass(pass);
+                    const auto stored = ReadBack(*device, resolved);
                     for (std::uint32_t y = 0; y < Height; ++y) {
                         for (std::uint32_t x = 0; x < Width; ++x) {
                             for (std::uint32_t channel = 0; channel < 4; ++channel) {
@@ -848,74 +858,79 @@ void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSa
                         Require(dccBytes + 8u <= metadata.bytes, "the DCC fixture has no adjacent-page control");
                         const std::array<std::byte, 4> adjacent{std::byte{0x7b}, std::byte{0x7b}, std::byte{0x7b}, std::byte{0x7b}};
                         AgcDriver::GuestMemory::Write(metadata.Address() + dccBytes, adjacent);
-                        device.ColorMetadataPass(pass);
-                        Require(ReadBack(device, resolved) == stored, "an adjacent driver store changed the resident DCC target");
+                        device->ColorMetadataPass(pass);
+                        Require(ReadBack(*device, resolved) == stored, "an adjacent driver store changed the resident DCC target");
                         static_cast<volatile std::uint8_t*>(metadata.data)[dccBytes + 4u] = 0x7c;
                         AgcDriver::GuestMemory::CollectWritesUncached(metadata.Address() + dccBytes, 8u);
-                        device.ColorMetadataPass(pass);
-                        Require(ReadBack(device, resolved) == stored, "an adjacent CPU store changed the resident DCC target");
+                        device->ColorMetadataPass(pass);
+                        Require(ReadBack(*device, resolved) == stored, "an adjacent CPU store changed the resident DCC target");
                         const std::array<std::byte, 1> same{std::byte{0}};
                         AgcDriver::GuestMemory::Write(metadata.Address(), same);
                         bool refused = false;
                         try {
-                            device.ColorMetadataPass(pass);
+                            device->ColorMetadataPass(pass);
                         } catch (const std::runtime_error& error) {
                             refused = std::string_view(error.what()).find("writes to a resident multisampled DCC") != std::string_view::npos;
                         }
+                        ReopenAfterAbandonedBatch(device);
                         Require(refused, "a same-value driver DCC store did not invalidate multisampled DCC residency");
                     }
                     if (code == 0 && alphaOnMsb && cmaskMode == 0) {
                         static_cast<volatile std::uint8_t*>(source.data)[0] = 0;
                         bool refused = false;
                         try {
-                            device.ColorMetadataPass(pass);
+                            device->ColorMetadataPass(pass);
                         } catch (const std::runtime_error& error) {
                             refused = std::string_view(error.what()).find("writes to a resident multisampled DCC") != std::string_view::npos;
                             if (refused) expectRange(error.what(), "color", source.Address(), AgcDriver::Graphics::MultisampledColorBytes(target), samples);
                         }
+                        ReopenAfterAbandonedBatch(device);
                         Require(refused, "a same-value CPU color store did not invalidate multisampled DCC residency");
                     }
                     if (code == 0x40u && alphaOnMsb && cmaskMode == 0) {
                         static_cast<volatile std::uint8_t*>(metadata.data)[0] = 0x40u;
                         bool refused = false;
                         try {
-                            device.ColorMetadataPass(pass);
+                            device->ColorMetadataPass(pass);
                         } catch (const std::runtime_error& error) {
                             refused = std::string_view(error.what()).find("writes to a resident multisampled DCC") != std::string_view::npos;
                             if (refused) expectRange(error.what(), "DCC", metadata.Address(), AgcDriver::Graphics::MultisampledDccBytes(target), samples);
                         }
+                        ReopenAfterAbandonedBatch(device);
                         Require(refused, "a same-value CPU DCC store did not invalidate multisampled DCC residency");
                     }
                     if (code == 0x40u && alphaOnMsb && cmaskMode == 0xccu) {
                         reinterpret_cast<volatile std::uint8_t*>(target.cmaskAddress)[0] = 0xccu;
                         bool refused = false;
                         try {
-                            device.ColorMetadataPass(pass);
+                            device->ColorMetadataPass(pass);
                         } catch (const std::runtime_error& error) {
                             refused = std::string_view(error.what()).find("writes to a resident multisampled DCC") != std::string_view::npos;
                             if (refused) expectRange(error.what(), "CMASK", target.cmaskAddress, target.cmaskBytes, samples);
                         }
+                        ReopenAfterAbandonedBatch(device);
                         Require(refused, "a same-value CPU CMASK store did not invalidate multisampled DCC residency");
                     }
                     if (code == 0xc0u && alphaOnMsb && cmaskMode == 0) {
                         AgcDriver::GuestMemory::Unwatch(metadata.Address(), 4096);
-                        device.ColorMetadataPass(pass);
-                        Require(ReadBack(device, resolved) == stored, "unchanged metadata leaving the watch changed the multisampled target");
+                        device->ColorMetadataPass(pass);
+                        Require(ReadBack(*device, resolved) == stored, "unchanged metadata leaving the watch changed the multisampled target");
                         static_cast<volatile std::uint8_t*>(metadata.data)[0] = 0xffu;
                         bool refused = false;
                         try {
-                            device.ColorMetadataPass(pass);
+                            device->ColorMetadataPass(pass);
                         } catch (const std::runtime_error& error) {
                             refused = std::string_view(error.what()).find("writes to a resident multisampled DCC") != std::string_view::npos;
                             if (refused) expectRange(error.what(), "DCC", metadata.Address(), AgcDriver::Graphics::MultisampledDccBytes(target), samples);
                         }
+                        ReopenAfterAbandonedBatch(device);
                         Require(refused, "a changed unwatched metadata range remained eligible for multisampled DCC reuse");
                     }
                     if (code == 0x80u && alphaOnMsb && cmaskMode == 0) {
                         {
                             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-                            device.SubmitRecorded(true);
-                            device.WaitIdle();
+                            device->SubmitRecorded(true);
+                            device->WaitIdle();
                         }
                         {
                             GuestAllocations::Mutation mutation;
@@ -934,10 +949,11 @@ void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSa
                         Require(readRefused, "releasing DCC metadata removed the unpublished color read guard");
                         bool reuseRefused = false;
                         try {
-                            device.ColorMetadataPass(pass);
+                            device->ColorMetadataPass(pass);
                         } catch (const std::runtime_error& error) {
                             reuseRefused = std::string_view(error.what()).find("metadata was released") != std::string_view::npos;
                         }
+                        ReopenAfterAbandonedBatch(device);
                         Require(reuseRefused, "recreated DCC metadata reused a resident color target");
                     }
                     programCount = 0;
@@ -957,12 +973,12 @@ void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSa
         first.dccAddress = metadata.Address();
         first.dccPipeAligned = true;
         const Color written{0.25f, 0.25f, 0.25f, 0.25f};
-        Draw(device, first, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+        Draw(*device, first, false, Float32Export, Program(written, Float32Export, 1u), false, true);
         const std::vector<std::byte> ones(AgcDriver::Graphics::MultisampledDccBytes(first), std::byte{0xc0});
         AgcDriver::GuestMemory::Write(metadata.Address(), ones);
         auto second = first;
         second.pipeBankXor = 0x4000u;
-        Draw(device, second, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+        Draw(*device, second, false, Float32Export, Program(written, Float32Export, 1u), false, true);
         blocks.push_back(std::make_unique<Block>(layout.Bytes()));
         auto& resolved = *blocks.back();
         std::memset(resolved.data, 0, resolved.bytes);
@@ -970,8 +986,8 @@ void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSa
         pass.mode = AgcDriver::Graphics::ColorMetadataPass::Mode::Resolve;
         pass.source = second;
         pass.targets = {DecodeTarget(resolved)};
-        device.ColorMetadataPass(pass);
-        const auto stored = ReadBack(device, resolved);
+        device->ColorMetadataPass(pass);
+        const auto stored = ReadBack(*device, resolved);
         for (std::uint32_t y = 0; y < Height; ++y) {
             for (std::uint32_t x = 0; x < Width; ++x) {
                 for (std::uint32_t channel = 0; channel < 4; ++channel) {
@@ -984,10 +1000,11 @@ void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSa
         third.dccAlphaOnMsb = true;
         bool refused = false;
         try {
-            Draw(device, third, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+            Draw(*device, third, false, Float32Export, Program(written, Float32Export, 1u), false, true);
         } catch (const std::runtime_error& error) {
             refused = std::string_view(error.what()).find("layout or metadata changed") != std::string_view::npos;
         }
+        ReopenAfterAbandonedBatch(device);
         Require(refused, "a resident multisampled DCC target accepted a use with other DCC metadata");
         programCount = 0;
     }
@@ -1036,11 +1053,12 @@ void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSa
             }
             bool refused = false;
             try {
-                if (mode == 7) device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {target}});
-                else Draw(device, target, false, Float32Export, Program({0.25f, 0.25f, 0.25f, 0.25f}, Float32Export));
+                if (mode == 7) device->ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {target}});
+                else Draw(*device, target, false, Float32Export, Program({0.25f, 0.25f, 0.25f, 0.25f}, Float32Export));
             } catch (const std::runtime_error& error) {
                 refused = std::string_view(error.what()).find(expected) != std::string_view::npos;
             }
+            ReopenAfterAbandonedBatch(device);
             Require(refused, "unsupported initial multisampled DCC contents were not refused explicitly");
             programCount = 0;
         }
@@ -1049,21 +1067,21 @@ void DccFastClearTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSa
 
 }
 
-void DccRefillTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
+void DccRefillTests(std::unique_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t selectedSamples) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
     std::vector<std::unique_ptr<Block>> blocks;
     struct ClearTargets {
-        AgcDriver::VulkanDevice& device;
+        std::unique_ptr<AgcDriver::VulkanDevice>& device;
         ~ClearTargets() {
             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-            device.SubmitRecorded(true);
-            device.WaitIdle();
-            AgcDriver::Graphics::ClearMultisampleTargets(device.Device());
-            AgcDriver::Graphics::ClearCachedTextures(device.Device());
+            device->SubmitRecorded(true);
+            device->WaitIdle();
+            AgcDriver::Graphics::ClearMultisampleTargets(device->Device());
+            AgcDriver::Graphics::ClearCachedTextures(device->Device());
         }
     } clearTargets{device};
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
 #ifndef _WIN32
-    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     const auto decided = AgcDriver::Graphics::PrepareImportWatch(context);
     struct Restore {
         const AgcDriver::Graphics::Context& context;
@@ -1109,9 +1127,9 @@ void DccRefillTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSampl
                         target.cmaskAddress = cmask->Address();
                         target.cmaskBytes = AgcDriver::Graphics::CmaskBytes(Width, Height);
                         target.cmaskFastClear = true;
-                        device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {target}});
+                        device->ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::FmaskDecompress, {target}});
                     }
-                    Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+                    Draw(*device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
                     const auto dccBytes = AgcDriver::Graphics::MultisampledDccBytes(target);
                     std::string_view expected;
                     bool rewatchable = false;
@@ -1124,7 +1142,7 @@ void DccRefillTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSampl
                         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
                         const auto record = [&](const Block& block, std::size_t bytes, std::uint32_t value) {
                             const std::array<std::uint32_t, 4> pattern{value, value, value, value};
-                            Require(device.FillBuffer(block.Address(), bytes, pattern), "the metadata fill was not recorded on the GPU");
+                            Require(device->FillBuffer(block.Address(), bytes, pattern), "the metadata fill was not recorded on the GPU");
                             AgcDriver::Graphics::NoteColorMetadataFill(block.Address(), bytes, value);
                         };
                         record(metadata, dccBytes, refill);
@@ -1150,18 +1168,19 @@ void DccRefillTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSampl
                     if (!expected.empty()) {
                         bool refused = false;
                         try {
-                            Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+                            Draw(*device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
                             drawn = true;
                         } catch (const std::runtime_error& error) {
                             refused = std::string_view(error.what()).find(expected) != std::string_view::npos;
                         }
+                        ReopenAfterAbandonedBatch(device, &context);
                         Require(refused || (drawn && rewatchable), "a write to resident multisampled DCC metadata that is not a full fast-clear fill was not refused");
                         if (refused) {
                             programCount = 0;
                             continue;
                         }
                     }
-                    if (!drawn) Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+                    if (!drawn) Draw(*device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
                     blocks.push_back(std::make_unique<Block>(layout.Bytes()));
                     auto& resolved = *blocks.back();
                     std::memset(resolved.data, 0, resolved.bytes);
@@ -1169,8 +1188,8 @@ void DccRefillTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSampl
                     pass.mode = AgcDriver::Graphics::ColorMetadataPass::Mode::Resolve;
                     pass.source = target;
                     pass.targets = {DecodeTarget(resolved)};
-                    device.ColorMetadataPass(pass);
-                    const auto stored = ReadBack(device, resolved);
+                    device->ColorMetadataPass(pass);
+                    const auto stored = ReadBack(*device, resolved);
                     for (std::uint32_t y = 0; y < Height; ++y) {
                         for (std::uint32_t x = 0; x < Width; ++x) {
                             for (std::uint32_t channel = 0; channel < 4; ++channel) {
@@ -1187,7 +1206,7 @@ void DccRefillTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSampl
     }
 }
 
-void DccReplacementTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
+void DccReplacementTests(std::unique_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t selectedSamples) {
 #ifdef _WIN32
     static_cast<void>(device);
     static_cast<void>(selectedSamples);
@@ -1196,13 +1215,13 @@ void DccReplacementTests(AgcDriver::VulkanDevice& device, std::uint32_t selected
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
     std::vector<std::unique_ptr<Block>> blocks;
     struct ClearTargets {
-        AgcDriver::VulkanDevice& device;
+        std::unique_ptr<AgcDriver::VulkanDevice>& device;
         ~ClearTargets() {
             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-            device.SubmitRecorded(true);
-            device.WaitIdle();
-            AgcDriver::Graphics::ClearMultisampleTargets(device.Device());
-            AgcDriver::Graphics::ClearCachedTextures(device.Device());
+            device->SubmitRecorded(true);
+            device->WaitIdle();
+            AgcDriver::Graphics::ClearMultisampleTargets(device->Device());
+            AgcDriver::Graphics::ClearCachedTextures(device->Device());
         }
     } clearTargets{device};
     const Color written{0.25f, 0.25f, 0.25f, 0.25f};
@@ -1224,9 +1243,9 @@ void DccReplacementTests(AgcDriver::VulkanDevice& device, std::uint32_t selected
             target.dccPipeAligned = true;
             target.dccAlphaOnMsb = true;
             const auto dccBytes = AgcDriver::Graphics::MultisampledDccBytes(target);
-            Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+            Draw(*device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
             fill(metadata, dccBytes, 0xc0c0c0c0u);
-            Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+            Draw(*device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
             programCount = 0;
             AgcDriver::Graphics::GuestTextureResource cleared{};
             cleared.baseAddress = target.surfaceAddress;
@@ -1253,10 +1272,11 @@ void DccReplacementTests(AgcDriver::VulkanDevice& device, std::uint32_t selected
                 }
                 bool refused = false;
                 try {
-                    Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+                    Draw(*device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
                 } catch (const std::runtime_error& error) {
                     refused = std::string_view(error.what()).find("metadata was released") != std::string_view::npos;
                 }
+                ReopenAfterAbandonedBatch(device);
                 Require(refused, "a resident multisampled DCC target was drawn after part of its metadata was unmapped");
                 programCount = 0;
                 continue;
@@ -1266,25 +1286,25 @@ void DccReplacementTests(AgcDriver::VulkanDevice& device, std::uint32_t selected
             AgcDriver::Graphics::RequireNoMultisampleTarget(source.Address(), source.bytes, mode == 0u ? "a replaced metadata page" : "a replaced interior color page");
             Require(!recorded(), "a recorded comp-to-single clear survived the replacement of a page of its surface");
             fill(metadata, dccBytes, 0xc0c0c0c0u);
-            Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+            Draw(*device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
             programCount = 0;
         }
     }
 #endif
 }
 
-void DccImportWindowTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
+void DccImportWindowTests(std::unique_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t selectedSamples) {
     if (!AgcDriver::GuestMemory::WriteWatched()) return;
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
     std::vector<std::unique_ptr<Block>> blocks;
     struct ClearTargets {
-        AgcDriver::VulkanDevice& device;
+        std::unique_ptr<AgcDriver::VulkanDevice>& device;
         ~ClearTargets() {
             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-            device.SubmitRecorded(true);
-            device.WaitIdle();
-            AgcDriver::Graphics::ClearMultisampleTargets(device.Device());
-            AgcDriver::Graphics::ClearCachedTextures(device.Device());
+            device->SubmitRecorded(true);
+            device->WaitIdle();
+            AgcDriver::Graphics::ClearMultisampleTargets(device->Device());
+            AgcDriver::Graphics::ClearCachedTextures(device->Device());
         }
     } clearTargets{device};
     const Color written{0.25f, 0.25f, 0.25f, 0.25f};
@@ -1300,13 +1320,13 @@ void DccImportWindowTests(AgcDriver::VulkanDevice& device, std::uint32_t selecte
         target.dccAddress = metadata.Address();
         target.dccPipeAligned = true;
         target.dccAlphaOnMsb = true;
-        Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+        Draw(*device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
         Require(AgcDriver::GuestMemory::ImportWatched(metadata.Address(), BlockBytes, [&] {
             auto* first = reinterpret_cast<volatile std::uint8_t*>(metadata.data);
             *first = *first;
             return true;
         }), "the import over resident multisampled DCC metadata failed");
-        Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+        Draw(*device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
         Require(AgcDriver::GuestMemory::ImportWatched(metadata.Address(), BlockBytes, [&] {
             auto* first = reinterpret_cast<volatile std::uint8_t*>(metadata.data);
             *first = static_cast<std::uint8_t>(*first ^ 0xffu);
@@ -1314,10 +1334,11 @@ void DccImportWindowTests(AgcDriver::VulkanDevice& device, std::uint32_t selecte
         }), "the second import over resident multisampled DCC metadata failed");
         bool refused = false;
         try {
-            Draw(device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
+            Draw(*device, target, false, Float32Export, Program(written, Float32Export, 1u), false, true);
         } catch (const std::runtime_error& error) {
             refused = std::string_view(error.what()).find("writes to a resident multisampled DCC") != std::string_view::npos;
         }
+        ReopenAfterAbandonedBatch(device);
         Require(refused, "a store of new bytes to resident multisampled DCC metadata within an import window was not refused");
         programCount = 0;
     }
@@ -1806,7 +1827,7 @@ int main(int argc, char** argv) {
     try {
         std::unique_lock setup(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
         if (argc == 2 && (std::string_view(argv[1]) == "--dcc-unwatch" || std::string_view(argv[1]) == "--dcc-publish-gate" || std::string_view(argv[1]) == "--resolve-publication-order")) setup.lock();
-        const auto device = OpenVulkanTestDevice();
+        auto device = OpenVulkanTestDevice();
         if (setup.owns_lock()) setup.unlock();
         if (!device) return VulkanTestSkipped;
         if (argc == 2 && (std::string_view(argv[1]) == "--dcc-unwatch" || std::string_view(argv[1]) == "--dcc-publish-gate" || std::string_view(argv[1]) == "--resolve-publication-order")) {
@@ -1855,10 +1876,10 @@ int main(int argc, char** argv) {
             const auto samples = argc == 2 ? 0u : std::string_view(argv[2]) == "2" ? 2u : std::string_view(argv[2]) == "4" ? 4u : std::string_view(argv[2]) == "8" ? 8u : 0u;
             Require(argc == 2 || samples != 0, "unknown DCC test sample count");
             try {
-                DccFastClearTests(*device, samples);
-                DccRefillTests(*device, samples);
-                DccReplacementTests(*device, samples);
-                DccImportWindowTests(*device, samples);
+                DccFastClearTests(device, samples);
+                DccRefillTests(device, samples);
+                DccReplacementTests(device, samples);
+                DccImportWindowTests(device, samples);
             } catch (const std::runtime_error& error) {
                 if (std::string_view(error.what()) != "AGC graphics: the device cannot render color with the target's sample count") throw;
                 std::printf("skipped, the device lacks the requested multisample color attachments: %s\n", error.what());

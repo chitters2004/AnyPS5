@@ -296,11 +296,13 @@ bool ExerciseUpload(const Fixture& fixture) {
         elementViews = 0;
         failViewAt = failAt;
         bool threw = false;
-        try {
+        {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-            fixture.Make(0);
-        } catch (const std::exception&) {
-            threw = true;
+            try {
+                fixture.Make(0);
+            } catch (const std::exception&) {
+                threw = true;
+            }
         }
         const bool reached = failViewAt.exchange(0) <= 0;
         Balanced(fixture, before, std::string(name) + ", failing view " + std::to_string(failAt));

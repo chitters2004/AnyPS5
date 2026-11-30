@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -32,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -174,7 +176,12 @@ public:
     }
 
     ~Pages() {
-        AgcDriver::Graphics::StorageTexture::FlushPending(Address(), bytes, nullptr, "test release");
+        try {
+            AgcDriver::Graphics::StorageTexture::FlushPending(Address(), bytes, nullptr, "test release");
+        } catch (...) {
+            const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+            if (recorder == nullptr || recorder->Failure() == nullptr || std::current_exception() != recorder->Failure()) std::terminate();
+        }
         if (registered) GuestAllocations::Mutation().Remove(data);
 #ifdef _WIN32
         if (watched) {
@@ -343,6 +350,7 @@ struct Scene {
     Pages constants{BlockBytes};
     Pages spare{BlockBytes};
     Pages ring{BlockBytes};
+    bool abandoned = false;
     bool cachedVertex = false;
     std::deque<ShaderRecompiler::RecompileResult> vertexResults;
     std::uint32_t vertexPush = 0;
@@ -950,11 +958,12 @@ struct KeepFailure {
     AgcDriver::Graphics::DrawStopForTest stop;
 };
 
-constexpr std::array<KeepFailure, 3> KeepFailures{{
+constexpr std::array<KeepFailure, 2> KeepFailures{{
     {"an unrecorded draw that returned early", 1, AgcDriver::Graphics::DrawStopForTest::ReturnAfterResolve},
     {"a draw whose preparation threw", 1, AgcDriver::Graphics::DrawStopForTest::ThrowAfterResolve},
-    {"a recorded draw", 2, AgcDriver::Graphics::DrawStopForTest::None},
 }};
+
+constexpr KeepFailure RecordedKeepFailure{"a recorded draw", 2, AgcDriver::Graphics::DrawStopForTest::None};
 
 std::size_t Retained() {
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -1033,6 +1042,20 @@ void HeldSpaceInUse(Scene& scene) {
     }
 }
 
+void HeldSpaceAbandoned(Scene& scene) {
+    scene.Store(scene.constants, 0, 80);
+    Require(scene.DrawnColor() == 80 && scene.DrawnColor() == 80, std::string("address draw space reuse: the draws before ") + RecordedKeepFailure.what + " whose space keep failed did not read the guest constant");
+    FailKeep(scene, RecordedKeepFailure);
+    scene.abandoned = true;
+    std::string later;
+    try {
+        scene.Wait();
+    } catch (const std::exception& error) {
+        later = error.what();
+    }
+    Require(later == std::bad_alloc().what(), std::string("address draw space reuse: a device wait after ") + RecordedKeepFailure.what + " whose space keep failed abandoned its batch reported '" + later + "'");
+}
+
 void Disabled(Scene& scene) {
     scene.Store(scene.constants, 0, 70);
     Require(scene.DrawnColor() == 70, "address draw space reuse: the first draw with reuse off did not read the guest constant");
@@ -1076,9 +1099,10 @@ constexpr std::array<NamedCase, 15> DefaultCases{{
     {"sampled-texture", SampledTexture},
 }};
 
-constexpr std::array<NamedCase, 2> HeldCases{{
+constexpr std::array<NamedCase, 3> HeldCases{{
     {"held-space-retaken", HeldSpaceRetaken},
     {"held-space-in-use", HeldSpaceInUse},
+    {"held-space-abandoned", HeldSpaceAbandoned},
 }};
 
 constexpr std::array<NamedCase, 3> TransitionCases{{
@@ -1125,7 +1149,7 @@ int main(int argc, char** argv) {
                 Require(reused != 0 && verified == reused, "address draw space reuse: APS5_VERIFY_ADDRESS_DRAW_REUSE verified " + std::to_string(verified) + " of " + std::to_string(reused) + " served hits");
                 std::puts(("address draw space reuse: APS5_VERIFY_ADDRESS_DRAW_REUSE verified " + std::to_string(verified) + " of " + std::to_string(reused) + " served hits").c_str());
             }
-            scene.Wait();
+            if (!scene.abandoned) scene.Wait();
         }
         std::printf("address draw space reuse tests passed%s%s\n", mode.empty() ? "" : " ", only.empty() ? mode.c_str() : only.c_str());
         return 0;

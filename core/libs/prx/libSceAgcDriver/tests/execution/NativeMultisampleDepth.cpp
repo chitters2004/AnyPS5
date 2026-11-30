@@ -1572,8 +1572,17 @@ void CheckDrawFeedback() {
     depth.iterate256 = depth.htilePipeAligned = true;
     struct Cleanup {
         AgcDriver::VulkanDevice& device;
-        ~Cleanup() { device.WaitIdle(); ClearCachedTextures(device.Device()); ClearDepthSurfaces(device.Device()); }
-    } cleanup{*device};
+        std::string_view failure;
+        ~Cleanup() {
+            try {
+                device.WaitIdle();
+            } catch (const std::exception& error) {
+                if (failure.empty() || std::string_view(error.what()).find(failure) == std::string_view::npos) std::terminate();
+            }
+            ClearCachedTextures(device.Device());
+            ClearDepthSurfaces(device.Device());
+        }
+    } cleanup{*device, {}};
     State state{};
     state.stages = {ShaderPath::Vertex, 0u, 32u, 32u, std::nullopt, std::nullopt};
     state.depth = depth;
@@ -1601,6 +1610,22 @@ void CheckDrawFeedback() {
     std::array<std::byte, 1> probe{};
     TargetRefuses([&] { AgcDriver::GuestMemory::Read(depth.address, probe); }, "sample-preserving guest publication");
     Require(DepthSurfaceAt(depth.address), "a refused guest read retired a native depth surface a draw wrote");
+    TargetMemory testedMemory(depthBytes), testedMetadata(65536u);
+    std::memset(testedMetadata.Data(), 0, 65536u);
+    const auto guestByte = [](std::size_t offset) { return static_cast<std::byte>(offset * 7u + 3u); };
+    for (std::size_t offset = 0u; offset < depthBytes; ++offset) testedMemory.Data()[offset] = guestByte(offset);
+    auto tested = depth;
+    tested.address = testedMemory.Address();
+    tested.htileAddress = testedMetadata.Address();
+    auto depthTestOnly = state;
+    depthTestOnly.depth = tested;
+    depthTestOnly.depthWrite = false;
+    device->Draw(depthTestOnly, draw, initial);
+    device->WaitIdle();
+    Require(DepthSurfaceAt(tested.address), "a depth-test-only draw left no resident native depth surface");
+    AgcDriver::GuestMemory::Read(tested.address + depthBytes - 1u, probe);
+    Require(probe[0] == guestByte(depthBytes - 1u), "a guest read after a depth-test-only draw did not return its guest bytes");
+    Require(!DepthSurfaceAt(tested.address), "a guest read left a native depth surface only depth-tested resident");
     reader.spirv = DepthFeedbackFragmentShader(binding, true);
     reader.variantId = 3u;
     const auto words = DepthSampleWords(depth);
@@ -1615,23 +1640,10 @@ void CheckDrawFeedback() {
     image.imageSamplers = {0u};
     reader.bindings.push_back(std::move(image));
     const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &reader, pixelOffset}}};
-    TargetRefuses([&] { device->Draw(state, draw, shaders); }, "sampling a native multisampled depth target the draw attaches");
-    device->WaitIdle();
-    TargetMemory testedMemory(depthBytes), testedMetadata(65536u);
-    std::memset(testedMetadata.Data(), 0, 65536u);
-    const auto guestByte = [](std::size_t offset) { return static_cast<std::byte>(offset * 7u + 3u); };
-    for (std::size_t offset = 0u; offset < depthBytes; ++offset) testedMemory.Data()[offset] = guestByte(offset);
-    auto tested = depth;
-    tested.address = testedMemory.Address();
-    tested.htileAddress = testedMetadata.Address();
-    state.depth = tested;
-    state.depthWrite = false;
-    device->Draw(state, draw, initial);
-    device->WaitIdle();
-    Require(DepthSurfaceAt(tested.address), "a depth-test-only draw left no resident native depth surface");
-    AgcDriver::GuestMemory::Read(tested.address + depthBytes - 1u, probe);
-    Require(probe[0] == guestByte(depthBytes - 1u), "a guest read after a depth-test-only draw did not return its guest bytes");
-    Require(!DepthSurfaceAt(tested.address), "a guest read left a native depth surface only depth-tested resident");
+    constexpr std::string_view feedback = "sampling a native multisampled depth target the draw attaches";
+    TargetRefuses([&] { device->Draw(state, draw, shaders); }, feedback);
+    cleanup.failure = feedback;
+    TargetRefuses([&] { device->WaitIdle(); }, feedback);
     std::puts("Native depth feedback refused through the draw resource path; a written surface refused and a depth-tested one retired on guest read");
 }
 

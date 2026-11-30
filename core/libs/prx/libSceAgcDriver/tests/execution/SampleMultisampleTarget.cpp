@@ -2455,13 +2455,23 @@ void ColdTextureDcc(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
     std::printf("Cold DCC color: %u samples preserve clears across overlapping imports and adjacent stores, and refuse real zero and nonzero stores\n", samples);
 }
 
-void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
+void ReopenAfterAbandonedBatch(std::unique_ptr<AgcDriver::VulkanDevice>& device, AgcDriver::Graphics::Context& context) {
+    const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    if (recorder == nullptr || recorder->Failure() == nullptr) return;
+    context = AgcDriver::Graphics::Context{};
+    device.reset();
+    device = OpenVulkanTestDevice();
+    Require(device != nullptr, "a new device did not open after a refusal abandoned its batch");
+    context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+}
+
+void TextureDccTarget(std::unique_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t samples) {
     using namespace AgcDriver::Graphics;
-    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
     const auto shift = static_cast<std::uint32_t>(std::countr_zero(samples));
     const auto clear = [&] {
-        device.SubmitRecorded(true);
-        device.WaitIdle();
+        device->SubmitRecorded(true);
+        device->WaitIdle();
         ClearCachedTextures(context.device);
         ClearMultisampleTargets(context.device);
     };
@@ -2480,6 +2490,7 @@ void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
         } catch (const std::exception& error) {
             refusal = error.what();
         }
+        ReopenAfterAbandonedBatch(device, context);
         Require(refusal.find(expected) != std::string::npos, what + " was not refused: " + refusal);
     };
     for (std::uint32_t mode = 0u; mode < 5u; ++mode) {
@@ -2496,12 +2507,12 @@ void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
         words[7] = static_cast<std::uint32_t>(dcc.Address() >> 16u);
         std::array<float, 4> expected{};
         expected[target.dccAlphaOnMsb ? 3u : 0u] = 1.0f;
-        CheckUniform(LoadSamples(device, words, samples), expected, "a DCC texture before its first color-target use");
+        CheckUniform(LoadSamples(*device, words, samples), expected, "a DCC texture before its first color-target use");
         if (mode == 0u) {
             bind(target);
-            CheckUniform(LoadSamples(device, words, samples), expected, "a DCC texture whose owner took CMASK, FMASK and DCC control");
+            CheckUniform(LoadSamples(*device, words, samples), expected, "a DCC texture whose owner took CMASK, FMASK and DCC control");
             bind(target);
-            CheckUniform(LoadSamples(device, words, samples), expected, "a DCC texture after its color target was reused");
+            CheckUniform(LoadSamples(*device, words, samples), expected, "a DCC texture after its color target was reused");
             auto control = target;
             control.dccControl = 0x8u;
             refused(control, "layout or metadata changed", "another DCC control on a color-target owner");
@@ -2750,9 +2761,9 @@ void NativeFmask(std::unique_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t
     }
 }
 
-int ColdNativeFmask(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
+int ColdNativeFmask(std::unique_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t samples) {
     using namespace AgcDriver::Graphics;
-    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
     const auto shift = static_cast<std::uint32_t>(std::countr_zero(samples));
     for (const std::uint8_t stored : {0u, 1u}) {
         Block colorMemory(4u * BlockBytes, true), dcc(BlockBytes, true), cmask(BlockBytes, true), fmask(BlockBytes, true, false);
@@ -2768,8 +2779,8 @@ int ColdNativeFmask(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
         Require(AgcDriver::GuestMemory::ImportWatched(fmask.Address(), fmask.bytes, [] { return true; }), "the overlapping watched import failed");
         if (!AgcDriver::GuestMemory::Watched(fmask.Address(), fmask.bytes)) {
             std::printf("cold native FMASK skipped, host imports are compared, not watched: a zero store over zero pages cannot be told apart\n");
-            device.SubmitRecorded(true);
-            device.WaitIdle();
+            device->SubmitRecorded(true);
+            device->WaitIdle();
             ClearCachedTextures(context.device);
             ClearMultisampleTargets(context.device);
             return VulkanTestSkipped;
@@ -2783,9 +2794,10 @@ int ColdNativeFmask(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
         } catch (const std::runtime_error& refusal) {
             error = refusal.what();
         }
+        ReopenAfterAbandonedBatch(device, context);
         Require(error.find("writes to a resident native FMASK") != std::string::npos, std::string(stored == 0u ? "a real zero store over cold native FMASK was not refused: " : "a real nonzero store over cold native FMASK was not refused: ") + error);
-        device.SubmitRecorded(true);
-        device.WaitIdle();
+        device->SubmitRecorded(true);
+        device->WaitIdle();
         ClearCachedTextures(context.device);
         ClearMultisampleTargets(context.device);
     }
@@ -2810,9 +2822,11 @@ int main(int argc, char** argv) {
         if (argc == 3 && (std::string_view(argv[1]) == "--initial-texture-dcc" || std::string_view(argv[1]) == "--texture-dcc-target")) {
             const auto samples = static_cast<std::uint32_t>(std::stoul(argv[2]));
             Require(samples == 2u || samples == 4u || samples == 8u, "unsupported initial texture sample count");
-            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-            if ((context.limits.framebufferColorSampleCounts & samples) == 0u || (context.limits.sampledImageColorSampleCounts & samples) == 0u) return VulkanTestSkipped;
-            if (std::string_view(argv[1]) == "--texture-dcc-target") TextureDccTarget(*device, samples);
+            {
+                const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+                if ((context.limits.framebufferColorSampleCounts & samples) == 0u || (context.limits.sampledImageColorSampleCounts & samples) == 0u) return VulkanTestSkipped;
+            }
+            if (std::string_view(argv[1]) == "--texture-dcc-target") TextureDccTarget(device, samples);
             else InitialTextureDcc(*device, samples);
             return 0;
         }
@@ -2831,16 +2845,18 @@ int main(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--cold-native-fmask") {
             const auto samples = static_cast<std::uint32_t>(std::stoul(argv[2]));
             Require(samples == 2u || samples == 8u, "the cold native FMASK probe requires two or eight samples");
-            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
-            if (!context.storageImageMultisample || (context.limits.framebufferColorSampleCounts & samples) == 0u) {
-                std::printf("cold native FMASK skipped, the device does not render or store %u-sample color\n", samples);
-                return VulkanTestSkipped;
+            {
+                const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+                if (!context.storageImageMultisample || (context.limits.framebufferColorSampleCounts & samples) == 0u) {
+                    std::printf("cold native FMASK skipped, the device does not render or store %u-sample color\n", samples);
+                    return VulkanTestSkipped;
+                }
             }
             if (!BlocksWriteWatched()) {
                 std::printf("cold native FMASK skipped, host imports are compared, not watched: a zero store over zero pages cannot be told apart\n");
                 return VulkanTestSkipped;
             }
-            return ColdNativeFmask(*device, samples);
+            return ColdNativeFmask(device, samples);
         }
         if (argc == 2 && std::string_view(argv[1]) == "--native-vertex-input") return NativeVertexInput(device);
         if (argc == 4 && std::string_view(argv[1]) == "--reused-publication") {

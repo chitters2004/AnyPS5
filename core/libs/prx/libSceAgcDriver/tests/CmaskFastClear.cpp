@@ -168,8 +168,6 @@ void expectRefused(const std::function<void()>& action, const std::string& messa
 void oneFragment(AgcDriver::VulkanDevice& device) {
     auto color = target(ColorTileMode::RenderTarget);
     color.coverageSamples = 4;
-    prepare(color, [](std::uint32_t tileX, std::uint32_t tileY) { return tileX == 2 && tileY == 0; }, 3);
-    expectRefused([&] { eliminate(device, color); }, "CMASK code 0x3 of a one-fragment color target is not implemented", "a one-fragment target with CMASK code 3");
     prepare(color, [](std::uint32_t, std::uint32_t) { return true; });
     eliminate(device, color);
     expect(device, color, [](std::uint32_t, std::uint32_t) { return Clear; }, "a fast-cleared one-fragment target eliminated");
@@ -179,6 +177,8 @@ void oneFragment(AgcDriver::VulkanDevice& device) {
     prepare(color, [](std::uint32_t tileX, std::uint32_t) { return tileX < 4; }, 0xc);
     eliminate(device, color);
     expect(device, color, [](std::uint32_t, std::uint32_t) { return Stale; }, "a one-fragment target with CMASK codes 0xc and 0xf eliminated");
+    prepare(color, [](std::uint32_t tileX, std::uint32_t tileY) { return tileX == 2 && tileY == 0; }, 3);
+    expectRefused([&] { eliminate(device, color); }, "CMASK code 0x3 of a one-fragment color target is not implemented", "a one-fragment target with CMASK code 3");
 }
 
 }
@@ -202,7 +202,6 @@ int main() {
         run(*device, ColorTileMode::RenderTarget, "SW_64KB_R_X");
         unknownCode(*device);
         oneFragment(*device);
-        device->WaitIdle();
         device.reset();
         {
             GuestAllocations::Mutation mutation;
