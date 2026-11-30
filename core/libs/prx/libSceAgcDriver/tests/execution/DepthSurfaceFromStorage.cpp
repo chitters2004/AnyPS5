@@ -1838,7 +1838,10 @@ void WriteBackFailureSweepCase(AgcDriver::VulkanDevice& device, std::uint8_t* fi
     const std::vector<std::uint8_t> expected(first, first + bytes);
     const auto retiles = AgcDriver::Graphics::StorageTexture::SlabRetiles();
     std::size_t failed = 0;
+    const auto diagStart = std::chrono::steady_clock::now();
     for (partialFailAfter = 0;; ++partialFailAfter) {
+        std::printf("DIAG layers=%u n=%u t=%lld ms\n", layers, static_cast<unsigned>(partialFailAfter), static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - diagStart).count()));
+        std::fflush(stdout);
         Require(partialFailAfter < 4096u, what + ": the allocation sweep did not end");
         const auto at = what + ", failing from allocation " + std::to_string(partialFailAfter);
         if (!unwatched) fill();
