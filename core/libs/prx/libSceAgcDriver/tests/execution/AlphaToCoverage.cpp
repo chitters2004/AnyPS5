@@ -1660,7 +1660,12 @@ void ResolvePublicationOrderTests(AgcDriver::VulkanDevice& device) {
 }
 
 #ifndef _WIN32
-const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples) {
+bool FailedForGood() {
+    const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    return recorder != nullptr && recorder->Failure() != nullptr;
+}
+
+const char* DccComparedImportCases(AgcDriver::VulkanDevice& device, std::uint32_t selectedSamples, std::size_t& next) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if (context.hostImportAlignment == 0) return "skipped, the device imports no host memory, so no multisampled DCC plane lies in a compared host import";
     Require(AgcDriver::GuestMemory::WriteWatched(), "the guest arena is not write-watched");
@@ -1679,6 +1684,7 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
     struct ClearTargets {
         AgcDriver::VulkanDevice& device;
         ~ClearTargets() {
+            if (FailedForGood()) return;
             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
             device.SubmitRecorded(true);
             device.WaitIdle();
@@ -1694,9 +1700,11 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
     const Color written{0.25f, 0.25f, 0.25f, 0.25f};
     const Color initial{0.0f, 0.0f, 0.0f, 1.0f};
     constexpr std::string_view deviceLimit = "AGC graphics: the device cannot render color with the target's sample count";
+    std::size_t index = 0;
     for (const auto samples : {2u, 4u, 8u}) {
         if (selectedSamples != 0 && samples != selectedSamples) continue;
         for (const auto mode : {7u, 8u, 9u, 10u, 11u, 0u, 1u, 2u, 3u, 4u, 5u, 6u}) {
+            if (index++ < next) continue;
             if (mode >= 7 && samples != 8) continue;
             if (mode == 5 && !watchedImportsHold) continue;
             const bool watchedImports = mode == 5;
@@ -1765,6 +1773,10 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
                 Require(refused, mode == 11 ? "an explicitly unwatched FMASK range was not refused at its initial import" : "an explicitly unwatched multisampled DCC color range was not refused at its initial import");
                 if (mode == 11) std::printf("8 samples, %s: refused at the initial import\n", fmaskCase);
                 programCount = 0;
+                if (FailedForGood()) {
+                    next = index;
+                    return nullptr;
+                }
                 continue;
             }
             blocks.push_back(std::make_unique<Block>(layout.Bytes()));
@@ -1817,9 +1829,25 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
             Require(refused, mode == 3 ? "a same-value driver store over a compared CMASK range did not invalidate multisampled DCC residency" : mode == 10 ? "a same-value driver store over a compared FMASK range did not invalidate its residency" : mode == 9 ? "a CPU store of a new byte over a compared FMASK range did not invalidate its residency" : "a CPU store of new bytes over a compared multisampled DCC plane did not invalidate its residency");
             if (mode >= 9) std::printf("8 samples, %s: refused at reuse\n", fmaskCase);
             programCount = 0;
+            if (FailedForGood()) {
+                next = index;
+                return nullptr;
+            }
         }
     }
+    next = index;
     return nullptr;
+}
+
+const char* DccComparedImportTests(std::unique_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t selectedSamples) {
+    std::size_t next = 0;
+    for (;;) {
+        const auto start = next;
+        if (const char* skipped = DccComparedImportCases(*device, selectedSamples, next)) return skipped;
+        if (!FailedForGood()) return nullptr;
+        Require(next > start, "a compared host import case failed the device without finishing");
+        ReopenAfterAbandonedBatch(device);
+    }
 }
 #endif
 
@@ -1897,7 +1925,7 @@ int main(int argc, char** argv) {
 #else
             const char* skipped = nullptr;
             try {
-                skipped = DccComparedImportTests(*device, samples);
+                skipped = DccComparedImportTests(device, samples);
             } catch (const std::runtime_error& error) {
                 if (std::string_view(error.what()) != "AGC graphics: the device cannot render color with the target's sample count") throw;
                 std::printf("skipped, the device lacks the requested multisample color attachments: %s\n", error.what());
