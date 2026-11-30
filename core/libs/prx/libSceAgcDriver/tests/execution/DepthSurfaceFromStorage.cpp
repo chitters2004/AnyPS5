@@ -1844,8 +1844,13 @@ void WriteBackFailureSweepCase(AgcDriver::VulkanDevice& device, std::uint8_t* fi
         std::fflush(stdout);
         Require(partialFailAfter < 4096u, what + ": the allocation sweep did not end");
         const auto at = what + ", failing from allocation " + std::to_string(partialFailAfter);
+        auto phase = std::chrono::steady_clock::now();
         if (!unwatched) fill();
+        if (partialFailAfter < 6) std::printf("DIAG   fill %lld us\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - phase).count())), std::fflush(stdout);
+        phase = std::chrono::steady_clock::now();
         StoreRow(device, first, VK_FORMAT_D32_SFLOAT, layers);
+        if (partialFailAfter < 6) std::printf("DIAG   storeRow %lld us\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - phase).count())), std::fflush(stdout);
+        phase = std::chrono::steady_clock::now();
         flushRaceRole = 1;
         AgcDriver::Graphics::StorageTexture::SetFlushingHookForTest(&FailAllocationsWhileStoring);
         AgcDriver::Graphics::StorageTexture::SetFlushStoredHookForTest(&StopAllocationFailuresAfterStores);
@@ -1860,10 +1865,18 @@ void WriteBackFailureSweepCase(AgcDriver::VulkanDevice& device, std::uint8_t* fi
         AgcDriver::Graphics::StorageTexture::SetFlushingHookForTest(nullptr);
         flushRaceRole = 0;
         failed += threw ? 1u : 0u;
+        if (partialFailAfter < 6) std::printf("DIAG   failingFlush %lld us\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - phase).count())), std::fflush(stdout);
+        phase = std::chrono::steady_clock::now();
         try {
             Store(device, view, StoreSteeperRowLayerCode);
+            if (partialFailAfter < 6) std::printf("DIAG   store %lld us\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - phase).count())), std::fflush(stdout);
+            phase = std::chrono::steady_clock::now();
             AgcDriver::GuestMemory::FlushGpuWrites(Address(first), bytes);
+            if (partialFailAfter < 6) std::printf("DIAG   flushGpuWrites %lld us\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - phase).count())), std::fflush(stdout);
+            phase = std::chrono::steady_clock::now();
             device.WaitIdle();
+            if (partialFailAfter < 6) std::printf("DIAG   waitIdle %lld us\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - phase).count())), std::fflush(stdout);
+            phase = std::chrono::steady_clock::now();
         } catch (const std::exception& error) {
             failures.push_back(at + ": the next store or flush threw: " + error.what());
             break;
