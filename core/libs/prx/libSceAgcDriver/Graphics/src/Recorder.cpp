@@ -1408,6 +1408,7 @@ struct Recorder::ProgressWatcher {
 };
 
 Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(context), id(nextRecorderId.fetch_add(1)) {
+    unwoundFailure = std::make_exception_ptr(std::runtime_error("recorder: a recording that failed part-way abandoned its batch"));
     GuestMemory::SetGpuUnwindHook(&Recorder::discardUnwound);
     // Idempotent: the same hook for every recorder (the deferred lists are per thread, not per recorder).
     GuestMemory::SetGpuUnlockHook(&ReleaseDeferredKeeps);
@@ -5169,8 +5170,7 @@ void Recorder::submitOpen() {
 
 void Recorder::AbandonOpen(std::exception_ptr error) noexcept {
     if (open == nullptr) return;
-    if (error == nullptr) error = std::make_exception_ptr(std::runtime_error("recorder: a recording that failed part-way abandoned its batch"));
-    abandon(std::move(open), std::move(error));
+    abandon(std::move(open), error != nullptr ? std::move(error) : unwoundFailure);
 }
 
 void Recorder::ReportFailure(std::exception_ptr error) noexcept {
@@ -5208,7 +5208,7 @@ void Recorder::discardUnwound() noexcept {
             unwound = *found;
             unwound->changedHold = 0;
         }
-        unwound->AbandonOpen(nullptr);
+        unwound->AbandonOpen(unwound->unwoundFailure);
     }
 }
 

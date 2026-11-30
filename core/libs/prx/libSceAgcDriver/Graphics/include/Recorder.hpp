@@ -1178,6 +1178,7 @@ private:
     std::uint64_t submissions = 0;
     std::uint64_t batchChanges = 0;
     std::uint64_t changedHold = 0;
+    std::exception_ptr unwoundFailure;
     std::atomic<bool> failed{false};
     mutable AgcDriver::Mutex failureMutex;
     std::exception_ptr failure;
