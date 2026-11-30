@@ -257,8 +257,25 @@ void RecordedBeforeRecoverableRefusal(AgcDriver::VulkanDevice& device, Recorder&
         Require(recorder.Submissions() == submitted + 1 && filled.First() == value && labelled.First() == value, what + ": the batch kept through the refusal did not run the fill and the label");
     };
     refuse([] { AgcDriver::DriverDetail::RefuseCompilePending("injected compile pending"); }, Pattern + 7u, "compile pending");
-    refuse([] { AgcDriver::DriverDetail::RefuseDraw(0, "injected refused draw"); }, Pattern + 8u, "refused draw");
-    std::puts("a draw refused before it recorded keeps a fill and a label recorded outside any operation earlier in the same hold");
+    refuse([] {
+        Recorder::SettleHold();
+        throw AgcDriver::DriverDetail::RefusedDraw(0, "injected refused draw");
+    }, Pattern + 8u, "refused draw");
+    SyncLocked(recorder);
+    const auto submitted = recorder.Submissions();
+    const auto reason = Escape([&] {
+        std::lock_guard gpu(Gpu());
+        Require(Fill(device, filled, Uniform(Pattern + 9u)), "the fill before the settled stage was not recorded");
+        Recorder::SettleHold();
+        Require(Fill(device, labelled, Uniform(Pattern + 9u)), "the fill inside the refused stage was not recorded");
+        throw AgcDriver::DriverDetail::RefusedDraw(0, "injected refused draw");
+    });
+    Require(reason == "injected refused draw", "the refused stage threw '" + reason + "'");
+    Require(!recorder.Recording(), "a draw refused after its stage recorded kept the batch");
+    RequireRefused([&] { SyncLocked(recorder); }, UnwoundFailure, "a sync after a draw refused after its stage recorded");
+    RequireRefused([&] { device.WaitIdle(); }, UnwoundFailure, "a device wait after a draw refused after its stage recorded");
+    Require(recorder.Submissions() == submitted && filled.First() != Pattern + 9u && labelled.First() != Pattern + 9u, "the batch of a draw refused after its stage recorded was submitted");
+    std::puts("a draw refused before it recorded keeps a fill and a label recorded outside any operation earlier in the same hold, and a draw refused after its stage recorded abandons the batch");
 }
 
 void FailedCopyNote(AgcDriver::VulkanDevice& device, Recorder& recorder, const GuestBlock& source, const GuestBlock& destination) {
