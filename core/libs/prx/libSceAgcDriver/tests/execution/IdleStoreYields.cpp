@@ -29,6 +29,11 @@ constexpr std::uint64_t Piece = 4u << 20u;
 alignas(4) std::atomic<std::uint32_t> betweenImagesHold{0};
 alignas(4) std::atomic<std::uint32_t> withinAnImageHold{0};
 alignas(4) std::atomic<std::uint32_t> mutexWaiterHold{0};
+alignas(4) std::atomic<std::uint32_t> hookReadHold{0};
+alignas(4) std::atomic<std::uint32_t> flushReadHold{0};
+alignas(4) std::atomic<std::uint32_t> finderHold{0};
+alignas(4) std::atomic<std::uint32_t> listedReadHold{0};
+alignas(4) std::atomic<std::uint32_t> clearReadHold{0};
 
 alignas(256) constexpr std::array<std::uint32_t, 8> StoreRowZeroCode{
     0x7e040300, 0x7e060280, 0x7e0202ff, Stored, 0xf0200108, 0x00020102, 0xbf810000, 0xbf810000,
@@ -241,6 +246,180 @@ void StopsForMutexWaiter() {
     Require(Contains(first.Address(), first.Address() + first.bytes) && Contains(second.Address(), second.Address() + second.bytes), "the idle stores did not bring both results to guest memory");
 }
 
+struct PieceReader {
+    bool throughHook = false;
+    std::uint64_t begin = 0;
+    std::uint64_t split = 0;
+    std::uint64_t end = 0;
+    std::atomic<bool> started{false};
+    std::atomic<bool> done{false};
+    std::atomic<bool> sawStored{false};
+    std::atomic<bool> restPending{true};
+    std::thread thread;
+};
+
+PieceReader* pieceReader = nullptr;
+
+bool RawContains(std::uint64_t begin, std::uint64_t end) {
+    const volatile std::uint32_t* words = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(begin));
+    for (std::size_t index = 0; index < (end - begin) / 4u; ++index) {
+        if (words[index] == Stored) return true;
+    }
+    return false;
+}
+
+void StartReaderInsidePiece(std::uint64_t, std::size_t) {
+    auto& reader = *pieceReader;
+    if (reader.started.exchange(true, std::memory_order_acq_rel)) return;
+    reader.thread = std::thread([&reader] {
+        const auto bytes = static_cast<std::size_t>(reader.end - reader.begin);
+        if (reader.throughHook) AgcDriver::GuestMemory::FlushGpuWrites(reader.begin, bytes);
+        else static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(reader.begin, bytes, nullptr, "idle yield fixture"));
+        reader.restPending.store(Pending(reader.split, reader.end), std::memory_order_release);
+        reader.sawStored.store(RawContains(reader.split, reader.end), std::memory_order_release);
+        reader.done.store(true, std::memory_order_release);
+    });
+    auto& mutex = AgcDriver::GuestMemory::GpuMutex();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (mutex.Waiters() == 0 && !reader.done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(200));
+}
+
+void ReadDuringIdlePieceStoresRest(bool throughHook, std::atomic<std::uint32_t>& label) {
+    Surface surface(2048, 1024);
+    Require(surface.bytes > Piece, "idle yield fixture: the large surface is not larger than one stored piece");
+    Registered registered({&surface});
+    std::vector<std::uint32_t> words;
+    AppendStore(words, surface, StoreRowZeroCode);
+    AppendStore(words, surface, StoreFarRowCode);
+    QueueHold hold(label);
+    SubmitAndWaitHeld(words, hold);
+    PieceReader reader;
+    reader.throughHook = throughHook;
+    reader.begin = surface.Address();
+    reader.split = reader.begin + Piece;
+    reader.end = reader.begin + surface.bytes;
+    pieceReader = &reader;
+    bool finished = true;
+    {
+        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        hold.Release();
+        Require(Pending(reader.begin, reader.end), "the large image has no pending results");
+        AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(&StartReaderInsidePiece);
+        finished = AgcDriver::Graphics::StorageTexture::FlushAllPendingUntil("idle", AgcDriver::GuestMemory::YieldToGpuMutexWaiters([] { return false; }));
+        AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(nullptr);
+    }
+    Require(reader.started.load(std::memory_order_acquire), "the idle store of the large image never flushed a piece");
+    reader.thread.join();
+    pieceReader = nullptr;
+    Require(!finished, "the idle store did not yield to the read blocked behind its first piece");
+    Require(!reader.restPending.load(std::memory_order_acquire), throughHook ? "a guest memory read that waited for the idle store's first piece left the rest of the image pending" : "a store that waited for the idle store's first piece left the rest of the image pending");
+    Require(!throughHook || reader.sawStored.load(std::memory_order_acquire), "a guest memory read that waited for the idle store's first piece read the rest of the image without its results");
+    Require(Contains(reader.split, reader.end), "the rest of the large image never reached guest memory");
+}
+
+void FinderSeesImageBehindBlockedFlush() {
+    Surface surface(256, 256);
+    Registered registered({&surface});
+    std::vector<std::uint32_t> words;
+    AppendStore(words, surface, StoreRowZeroCode);
+    QueueHold hold(finderHold);
+    SubmitAndWaitHeld(words, hold);
+    const auto begin = surface.Address();
+    const auto end = begin + surface.bytes;
+    auto& mutex = AgcDriver::GuestMemory::GpuMutex();
+    std::atomic<bool> stored{false};
+    std::thread flusher;
+    bool found = false;
+    {
+        std::lock_guard gpuLock(mutex);
+        hold.Release();
+        Require(Pending(begin, end), "the image has no pending results");
+        flusher = std::thread([&] { stored.store(AgcDriver::Graphics::StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, "idle yield fixture"), std::memory_order_release); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (mutex.Waiters() == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(200));
+        Require(mutex.Waiters() != 0, "the flushing thread never blocked on the GPU mutex");
+        found = AgcDriver::Graphics::StorageTexture::FindPending(begin, surface.bytes) != nullptr;
+    }
+    flusher.join();
+    Require(found, "an image a flush had selected but not yet stored was invisible to a lookup made under the GPU mutex");
+    Require(stored.load(std::memory_order_acquire) && !Pending(begin, end), "the flush behind the GPU mutex did not store the image");
+}
+
+struct LateReader {
+    bool indexWithoutImage = false;
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    std::atomic<bool> started{false};
+    std::atomic<bool> checking{false};
+    std::atomic<bool> heldAcrossEnd{false};
+    std::atomic<bool> flushDone{false};
+    std::atomic<bool> done{false};
+    std::atomic<bool> restPending{true};
+    std::atomic<bool> sawStored{false};
+    std::thread thread;
+};
+
+LateReader* lateReader = nullptr;
+thread_local bool onLateReader = false;
+
+void HoldCheckUntilFlushEnds(std::uint64_t, std::size_t) {
+    if (!onLateReader) return;
+    auto& reader = *lateReader;
+    if (reader.checking.exchange(true, std::memory_order_acq_rel)) return;
+    reader.heldAcrossEnd.store(!reader.flushDone.load(std::memory_order_acquire), std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!reader.flushDone.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(200));
+}
+
+void StartReaderWhileFlushing(std::uint64_t, std::size_t) {
+    auto& reader = *lateReader;
+    if (reader.started.exchange(true, std::memory_order_acq_rel)) return;
+    if (reader.indexWithoutImage) static_cast<void>(Pending(reader.begin, reader.end));
+    reader.thread = std::thread([&reader] {
+        onLateReader = true;
+        AgcDriver::GuestMemory::FlushGpuWrites(reader.begin, static_cast<std::size_t>(reader.end - reader.begin));
+        reader.restPending.store(Pending(reader.begin, reader.end), std::memory_order_release);
+        reader.sawStored.store(RawContains(reader.begin, reader.end), std::memory_order_release);
+        reader.done.store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!reader.checking.load(std::memory_order_acquire) && !reader.done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::microseconds(200));
+}
+
+void ReadAsPieceStoreEndsStoresRest(bool indexWithoutImage, std::atomic<std::uint32_t>& label) {
+    Surface surface(2048, 1024);
+    Require(surface.bytes > Piece, "idle yield fixture: the large surface is not larger than one stored piece");
+    Registered registered({&surface});
+    std::vector<std::uint32_t> words;
+    AppendStore(words, surface, StoreRowZeroCode);
+    AppendStore(words, surface, StoreFarRowCode);
+    QueueHold hold(label);
+    SubmitAndWaitHeld(words, hold);
+    LateReader reader;
+    reader.indexWithoutImage = indexWithoutImage;
+    reader.begin = surface.Address() + Piece;
+    reader.end = surface.Address() + surface.bytes;
+    lateReader = &reader;
+    {
+        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        hold.Release();
+        Require(Pending(reader.begin, reader.end), "the large image has no pending results past its first piece");
+        AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(&StartReaderWhileFlushing);
+        AgcDriver::Graphics::StorageTexture::SetFlushingCheckHookForTest(&HoldCheckUntilFlushEnds);
+        static_cast<void>(AgcDriver::Graphics::StorageTexture::FlushPending(surface.Address(), static_cast<std::size_t>(Piece), nullptr, "idle yield fixture"));
+        AgcDriver::Graphics::StorageTexture::SetFlushingRangeHookForTest(nullptr);
+        reader.flushDone.store(true, std::memory_order_release);
+    }
+    Require(reader.started.load(std::memory_order_acquire), "the store of the first piece never selected the large image");
+    reader.thread.join();
+    AgcDriver::Graphics::StorageTexture::SetFlushingCheckHookForTest(nullptr);
+    lateReader = nullptr;
+    Require(reader.checking.load(std::memory_order_acquire) && reader.heldAcrossEnd.load(std::memory_order_acquire), "the read never checked for a flush in progress while the first piece was stored");
+    Require(!reader.restPending.load(std::memory_order_acquire), indexWithoutImage ? "a read that found the registry clear while the first piece was stored left the rest of the image pending" : "a read that listed no image while the first piece was stored left the rest of the image pending");
+    Require(reader.sawStored.load(std::memory_order_acquire), "a read made while the first piece was stored read the rest of the image without its results");
+    Require(Contains(reader.begin, reader.end), "the rest of the large image never reached guest memory");
+}
+
 void CountsMutexWaiters() {
     auto& mutex = AgcDriver::GuestMemory::GpuMutex();
     Require(mutex.Waiters() == 0, "the GPU mutex reported a waiter while nobody was blocked on it");
@@ -278,6 +457,11 @@ int main() {
         StopsBetweenImages();
         StopsWithinAnImage();
         StopsForMutexWaiter();
+        ReadDuringIdlePieceStoresRest(true, hookReadHold);
+        ReadDuringIdlePieceStoresRest(false, flushReadHold);
+        FinderSeesImageBehindBlockedFlush();
+        ReadAsPieceStoreEndsStoresRest(false, listedReadHold);
+        ReadAsPieceStoreEndsStoresRest(true, clearReadHold);
         AgcDriverShutdown_nid_postfix();
         std::puts("idle store yields tests passed");
         return 0;
