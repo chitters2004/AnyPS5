@@ -1064,6 +1064,7 @@ private:
     void refuseAfterFailure();
     static void discardUnwound() noexcept;
     void flushDeferredDispatch();
+    void runAfter(std::vector<std::function<void(Recorder&)>>& work);
     bool runConflict(std::span<const RunAccess> accesses) const;
     bool joinsRun(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses) const;
     void dropStaleHoldKept();

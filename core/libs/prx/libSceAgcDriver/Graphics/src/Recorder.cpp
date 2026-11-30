@@ -2023,17 +2023,17 @@ void Recorder::flushDeferredDispatch() {
     CountBarriers(CommandClass::DispatchTrailing);
     open->coveredAccess = dispatchedAccess;
     overlapFlushed.fetch_add(1, std::memory_order_relaxed);
-    std::exception_ptr failure;
-    for (auto& work : after) {
+    runAfter(after);
+}
+
+void Recorder::runAfter(std::vector<std::function<void(Recorder&)>>& work) {
+    for (auto& step : work) {
         try {
-            work(*this);
+            step(*this);
         } catch (...) {
-            if (failure == nullptr) failure = std::current_exception();
+            AbandonOpen(std::current_exception());
+            throw;
         }
-    }
-    if (failure != nullptr) {
-        AbandonOpen(failure);
-        std::rethrow_exception(failure);
     }
 }
 
@@ -2232,18 +2232,7 @@ void Recorder::endOpenRenderPass(PassBreak by, bool barrier) {
     pass = {};
     pass.closedBy = by;
     PerformanceTrace::Amount(PassBreakScopeNames[static_cast<std::size_t>(by)], 1);
-    std::exception_ptr failure;
-    for (auto& work : after) {
-        try {
-            work(*this);
-        } catch (...) {
-            if (failure == nullptr) failure = std::current_exception();
-        }
-    }
-    if (failure != nullptr) {
-        AbandonOpen(failure);
-        std::rethrow_exception(failure);
-    }
+    runAfter(after);
 }
 
 void Recorder::QueueKeyStore(VkBuffer buffer, VkDeviceSize first, VkDeviceSize last, std::shared_ptr<void> seed, std::uint64_t begin, std::uint64_t end) {
