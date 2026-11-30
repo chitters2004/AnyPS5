@@ -5026,6 +5026,7 @@ void Recorder::Submit() {
     refuseAfterFailure();
     try {
         submitOpen();
+        settledChanges = batchChanges;
     } catch (...) {
         if (unsubmitted != nullptr) abandon(std::move(unsubmitted), std::current_exception());
         else if (open != nullptr) abandon(std::move(open), std::current_exception());
@@ -5173,6 +5174,16 @@ void Recorder::AbandonOpen(std::exception_ptr error) noexcept {
     abandon(std::move(open), error != nullptr ? std::move(error) : unwoundFailure);
 }
 
+void Recorder::Operation::Finished() noexcept {
+    if (recorder != nullptr && recorder->settledChanges >= entry) recorder->settledChanges = recorder->batchChanges;
+}
+
+bool Recorder::Operation::Failed() noexcept {
+    if (recorder == nullptr || recorder->batchChanges == entry) return false;
+    recorder->AbandonOpen(std::current_exception());
+    return true;
+}
+
 void Recorder::ReportFailure(std::exception_ptr error) noexcept {
     std::lock_guard lock(failureMutex);
     if (failure == nullptr) failure = std::move(error);
@@ -5187,8 +5198,11 @@ std::exception_ptr Recorder::Failure() const {
 
 void Recorder::noteChange() {
     if (failed.load(std::memory_order_acquire)) [[unlikely]] refuseAfterFailure();
+    if (const auto hold = GuestMemory::GpuMutex().NoteChange(); hold != changedHold) {
+        changedHold = hold;
+        settledChanges = batchChanges;
+    }
     ++batchChanges;
-    changedHold = GuestMemory::GpuMutex().NoteChange();
 }
 
 void Recorder::refuseAfterFailure() {
@@ -5203,7 +5217,7 @@ void Recorder::discardUnwound() noexcept {
         Recorder* unwound = nullptr;
         {
             std::lock_guard lock(liveRecordersMutex);
-            const auto found = std::find_if(liveRecorders.begin(), liveRecorders.end(), [hold](const Recorder* recorder) { return recorder->changedHold == hold; });
+            const auto found = std::find_if(liveRecorders.begin(), liveRecorders.end(), [hold](const Recorder* recorder) { return recorder->changedHold == hold && recorder->batchChanges != recorder->settledChanges; });
             if (found == liveRecorders.end()) return;
             unwound = *found;
             unwound->changedHold = 0;

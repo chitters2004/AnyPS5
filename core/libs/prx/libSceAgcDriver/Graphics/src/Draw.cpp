@@ -5184,14 +5184,6 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
     APS5_LOG_CHARS_OUT_DEBUG("Draw finished");
 }
 
-std::uint64_t batchChangesBefore(const Context& context) {
-    return context.recorder != nullptr ? context.recorder->BatchChanges() : 0;
-}
-
-void discardOpenBatchIfChanged(const Context& context, std::uint64_t changes) noexcept {
-    if (context.recorder != nullptr && context.recorder->BatchChanges() != changes) context.recorder->AbandonOpen(std::current_exception());
-}
-
 }
 
 constexpr std::uint64_t MaxCapturedTriangles = 1ull << 20u;
@@ -5380,11 +5372,13 @@ static DrawResult drawIntoOpenBatch(const Context& context, const State& state, 
 }
 
 DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, std::shared_ptr<const DrawRecipe>* recipeOut, const DrawTraceContext* trace, std::uint64_t shape, const std::vector<std::uint32_t>* contentKey) {
-    const auto changes = batchChangesBefore(context);
+    Recorder::Operation operation(context.recorder);
     try {
-        return drawIntoOpenBatch(context, state, draw, shaders, snapshots, recipeOut, trace, shape, contentKey);
+        auto result = drawIntoOpenBatch(context, state, draw, shaders, snapshots, recipeOut, trace, shape, contentKey);
+        operation.Finished();
+        return result;
     } catch (...) {
-        discardOpenBatchIfChanged(context, changes);
+        operation.Failed();
         throw;
     }
 }
@@ -5549,11 +5543,13 @@ static DrawRecipeOutcome drawRecipeIntoOpenBatch(const Context& context, const S
 }
 
 DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, const DrawRecipe& recipe, const DrawTraceContext* trace) {
-    const auto changes = batchChangesBefore(context);
+    Recorder::Operation operation(context.recorder);
     try {
-        return drawRecipeIntoOpenBatch(context, state, draw, shaders, snapshots, recipe, trace);
+        auto result = drawRecipeIntoOpenBatch(context, state, draw, shaders, snapshots, recipe, trace);
+        operation.Finished();
+        return result;
     } catch (...) {
-        discardOpenBatchIfChanged(context, changes);
+        operation.Failed();
         throw;
     }
 }

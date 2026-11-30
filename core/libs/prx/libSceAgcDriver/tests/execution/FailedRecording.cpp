@@ -494,9 +494,108 @@ void RenderPassEscape(const Context& context) {
     std::puts("an exception after a hold queued work after or extended the open render pass abandons the batch");
 }
 
+void ExpectKept(const Context& context, Recorder& recorder, std::uint64_t submitted, const HostBuffer& buffer, const std::string& reason, const std::string& expected, const std::string& what) {
+    Require(reason == expected, what + ": the escape threw '" + reason + "'");
+    Require(recorder.Recording() && recorder.Failure() == nullptr, what + ": the batch of whole operations was abandoned");
+    SyncLocked(recorder);
+    WaitIdle(context);
+    Require(recorder.Submissions() == submitted, what + ": the kept batch was not submitted");
+    Require(buffer.First() == Pattern, what + ": the kept batch did not run");
+}
+
+void RecordOperation(Recorder& recorder, const std::shared_ptr<HostBuffer>& buffer) {
+    Recorder::Operation operation(&recorder);
+    buffer->RecordFill(recorder.Commands());
+    recorder.Keep(buffer);
+    operation.Finished();
+}
+
 void RecordOutside(Recorder& recorder, const std::shared_ptr<HostBuffer>& buffer) {
     buffer->RecordFill(recorder.Commands());
     recorder.Keep(buffer);
+}
+
+void SettledOperations(const Context& context) {
+    const auto escape = [&](const std::function<void(Recorder&, const std::shared_ptr<HostBuffer>&)>& hold, std::string_view what, std::uint64_t kept) {
+        Recorder recorder(context, true);
+        auto buffer = std::make_shared<HostBuffer>(context);
+        SyncLocked(recorder);
+        const auto submitted = recorder.Submissions();
+        const auto reason = Escape([&] {
+            std::lock_guard gpu(Gpu());
+            hold(recorder, buffer);
+            throw std::runtime_error("injected refusal");
+        });
+        if (kept != 0) ExpectKept(context, recorder, submitted + kept, *buffer, reason, "injected refusal", std::string(what));
+        else ExpectAbandoned(context, recorder, submitted, *buffer, reason, "injected refusal", std::string(what));
+    };
+    escape([](Recorder& recorder, const std::shared_ptr<HostBuffer>& buffer) { RecordOperation(recorder, buffer); }, "a refusal after a finished operation in the same hold", 1);
+    escape([](Recorder& recorder, const std::shared_ptr<HostBuffer>& buffer) {
+        RecordOperation(recorder, buffer);
+        Recorder::Operation refused(&recorder);
+        try {
+            throw std::runtime_error("injected refusal");
+        } catch (...) {
+            Require(!refused.Failed(), "an operation that recorded nothing abandoned its batch");
+            throw;
+        }
+    }, "an operation refused before it recorded, after a finished one in the same hold", 1);
+    escape([](Recorder& recorder, const std::shared_ptr<HostBuffer>& buffer) {
+        RecordOperation(recorder, buffer);
+        recorder.Sync();
+        RecordOperation(recorder, buffer);
+    }, "a refusal after operations on both sides of a sync in the same hold", 2);
+    escape([](Recorder& recorder, const std::shared_ptr<HostBuffer>& buffer) {
+        RecordOperation(recorder, buffer);
+        RecordOutside(recorder, buffer);
+    }, "a refusal after a recording outside any operation", 0);
+    escape([](Recorder& recorder, const std::shared_ptr<HostBuffer>& buffer) {
+        RecordOutside(recorder, buffer);
+        RecordOperation(recorder, buffer);
+    }, "a refusal after an operation that followed a recording outside any operation", 0);
+    {
+        Recorder recorder(context, true);
+        auto buffer = std::make_shared<HostBuffer>(context);
+        std::uint64_t submitted = 0;
+        {
+            std::lock_guard gpu(Gpu());
+            RecordOutside(recorder, buffer);
+            submitted = recorder.Submissions();
+        }
+        const auto reason = Escape([&] {
+            std::lock_guard gpu(Gpu());
+            RecordOperation(recorder, buffer);
+            throw std::runtime_error("injected refusal");
+        });
+        ExpectKept(context, recorder, submitted + 1, *buffer, reason, "injected refusal", "a refusal after a finished operation, in a later hold than a recording outside any operation");
+    }
+    {
+        Recorder recorder(context, true);
+        auto buffer = std::make_shared<HostBuffer>(context);
+        SyncLocked(recorder);
+        const auto submitted = recorder.Submissions();
+        std::string reason;
+        {
+            std::lock_guard gpu(Gpu());
+            RecordOperation(recorder, buffer);
+            reason = Escape([&] {
+                Recorder::Operation failed(&recorder);
+                try {
+                    RecordOutside(recorder, buffer);
+                    throw std::runtime_error("injected operation failure");
+                } catch (...) {
+                    Require(failed.Failed(), "an operation that recorded before it failed kept its batch");
+                    throw;
+                }
+            });
+            Require(!recorder.Recording(), "an operation that failed after it recorded kept the batch open inside the hold");
+        }
+        Require(reason == "injected operation failure", "the failed operation threw '" + reason + "'");
+        RequireRefused([&] { SyncLocked(recorder); }, "injected operation failure", "a sync after an operation that failed after it recorded");
+        WaitIdle(context);
+        Require(recorder.Submissions() == submitted && buffer->First() == 0, "the batch of an operation that failed after it recorded was submitted");
+    }
+    std::puts("an exception that leaves the GPU mutex keeps a batch of finished operations and abandons one with any other recording, and an operation that fails after it recorded abandons its batch at once");
 }
 
 void LaterCallbacksAfterFailure(const Context& context) {
@@ -843,6 +942,7 @@ int Run(std::string_view mode) {
             check("joined run", [&] { JoinedRunEscape(context); });
             check("store run", [&] { StoreRunEscape(context); });
             if (context.graphicsPipelineLibrary) check("render pass", [&] { RenderPassEscape(context); });
+            check("settled operations", [&] { SettledOperations(context); });
             check("later callbacks", [&] { LaterCallbacksAfterFailure(context); });
 #ifdef APS5_AGC_ALLOCATION_COUNT
             check("unwound without allocation", [&] { UnwoundWithoutAllocation(context); });

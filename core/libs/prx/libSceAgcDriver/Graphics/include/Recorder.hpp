@@ -382,7 +382,16 @@ public:
     void ReportFailure(std::exception_ptr error) noexcept;
     std::exception_ptr Failure() const;
     static void RefuseOnFailedDevice(VkDevice device);
-    std::uint64_t BatchChanges() const { return batchChanges; }
+    class Operation {
+    public:
+        explicit Operation(Recorder* recorder) noexcept : recorder(recorder), entry(recorder != nullptr ? recorder->batchChanges : 0) {}
+        void Finished() noexcept;
+        bool Failed() noexcept;
+
+    private:
+        Recorder* recorder;
+        std::uint64_t entry;
+    };
     void HoldNextSubmit(VkSemaphore semaphore, std::uint64_t value);
     bool SubmitHeld() const;
     // Submits the open batch and returns the serial of the newest submitted batch (0 when nothing was
@@ -1177,6 +1186,7 @@ private:
     mutable std::shared_ptr<const WriteRanges> published;
     std::uint64_t submissions = 0;
     std::uint64_t batchChanges = 0;
+    std::uint64_t settledChanges = 0;
     std::uint64_t changedHold = 0;
     std::exception_ptr unwoundFailure;
     std::atomic<bool> failed{false};

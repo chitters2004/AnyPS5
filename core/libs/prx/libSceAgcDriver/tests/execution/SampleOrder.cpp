@@ -1610,15 +1610,17 @@ std::size_t SweepAllocationFailures(FailedDrawDevice& fixture, const Pass& pass,
     return escaped;
 }
 
-void RefusedDrawKeepsBatch(AgcDriver::VulkanDevice& device, const Context& context, const Pass& earlier, Pass refused) {
+void RefusedDrawKeepsBatch(AgcDriver::VulkanDevice& device, const Context& context, const Pass& earlier, Pass refused, bool held) {
     auto& recorder = *AgcDriver::Graphics::Recorder::Active();
     Settle(device);
-    Draw(device, context, earlier);
-    Require(recorder.Recording(), "the earlier draw left no open batch");
     const auto submitted = recorder.Submissions();
     refused.beforeDraw = [] { FailAllocationsAfter_nid_no_patch(0); };
     bool escaped = false;
     try {
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
+        if (held) gpu.lock();
+        Draw(device, context, earlier);
+        Require(recorder.Recording(), "the earlier draw left no open batch");
         Draw(device, context, refused);
     } catch (const std::bad_alloc&) {
         escaped = true;
@@ -1634,7 +1636,7 @@ void RefusedDrawKeepsBatch(AgcDriver::VulkanDevice& device, const Context& conte
     refused.beforeDraw = {};
     Draw(device, context, refused);
     Settle(device);
-    std::puts("a draw refused before it records leaves the open batch, with the earlier draw, usable");
+    std::printf("a draw refused before it records leaves the open batch, with the earlier draw, usable%s\n", held ?", when both ran in one hold of the GPU mutex" : "");
 }
 
 int FailedDraws(std::unique_ptr<AgcDriver::VulkanDevice> opened) {
@@ -1670,7 +1672,8 @@ int FailedDraws(std::unique_ptr<AgcDriver::VulkanDevice> opened) {
     reordered.code = MaskCode(0u, 1u);
     reordered.shaderControl = 0x100u;
     reordered.order = order;
-    RefusedDrawKeepsBatch(device, context, reset, reordered);
+    RefusedDrawKeepsBatch(device, context, reset, reordered, false);
+    RefusedDrawKeepsBatch(device, context, reset, reordered, true);
     fixture.setup = {reset};
     SweepAllocationFailures(fixture, reordered, false, false, std::to_string(*samples) + "x depth draw in the guest's sample order");
     SweepAllocationFailures(fixture, reordered, false, true, std::to_string(*samples) + "x depth draw in the guest's sample order");

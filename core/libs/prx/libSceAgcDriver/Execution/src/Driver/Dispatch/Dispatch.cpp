@@ -1043,8 +1043,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         phaseTiming.Phase(PhaseNoteWriters);
         auto* const keysRecorder = filledKeys ? Graphics::Recorder::Active() : nullptr;
         const auto keysNoteBefore = keysRecorder != nullptr ? keysRecorder->LastWriteNote(keysFill->base, keysFill->bytes) : 0;
-        auto* const dispatchRecorder = Graphics::Recorder::Active();
-        const auto changesBefore = dispatchRecorder != nullptr ? dispatchRecorder->BatchChanges() : 0;
+        Graphics::Recorder::Operation operation(Graphics::Recorder::Active());
         try {
             if (recipeHit != nullptr) {
                 VulkanDevice::IndirectOutcome outcome{0, 0};
@@ -1063,10 +1062,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 localDevice->Dispatch(compiled, groups[0], groups[1], groups[2], snapshots, address, std::move(prepared), htileClearCompletion.has_value() ? nullptr : (attachTo != nullptr ? &builtRecipe : nullptr), htileClearCompletion, registeredViews);
             }
         } catch (const std::exception& error) {
-            const bool recorded = dispatchRecorder != nullptr && dispatchRecorder->BatchChanges() != changesBefore;
-            if (recorded) dispatchRecorder->AbandonOpen(std::current_exception());
-            if (rethrow(error, recorded)) return;
+            if (rethrow(error, operation.Failed())) return;
         }
+        operation.Finished();
         if (keysRecorder != nullptr && keysRecorder == Graphics::Recorder::Active()) {
             const auto note = keysRecorder->LastWriteNote(keysFill->base, keysFill->bytes);
             if (note != 0 && note != keysNoteBefore) Graphics::NoteKeysFillOnGpu(keysFill->base, keysFill->bytes, *filledKeys);
