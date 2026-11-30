@@ -29,6 +29,7 @@ public:
 };
 
 [[noreturn]] void RefuseCompilePending(const char* what);
+[[noreturn]] void RefuseDraw(std::uint64_t address, const std::exception& error);
 
 bool SkipRefusedDraws();
 bool AsyncDrawCompile();

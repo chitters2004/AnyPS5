@@ -301,8 +301,8 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::materializeDraw
 } catch (const DrawCompilePending&) {
     throw;
 } catch (const std::exception& error) {
-    if (const auto* recorder = Graphics::Recorder::Active(); !SkipRefusedDraws() || (recorder != nullptr && recorder->Failure() != nullptr)) throw;
-    throw RefusedDraw(programs[i].binary.codeAddress, error.what());
+    if (!SkipRefusedDraws()) throw;
+    RefuseDraw(programs[i].binary.codeAddress, error);
 }
 
 void Driver::recordStageDataPositions(DispatchVariant& variant, const ShaderRecompiler::ResourceCapture& capture, const std::vector<Graphics::DecodeRead>& decodeReads) {

@@ -27,6 +27,11 @@ void RefuseCompilePending(const char* what) {
     throw DrawCompilePending(what);
 }
 
+void RefuseDraw(std::uint64_t address, const std::exception& error) {
+    if (const auto* recorder = Graphics::Recorder::Active(); recorder != nullptr && recorder->Failure() != nullptr) throw;
+    throw RefusedDraw(address, error.what());
+}
+
 double TraceMs() {
     static const auto origin = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - origin).count();

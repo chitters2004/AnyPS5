@@ -247,6 +247,14 @@ void RefusalKeepsBatch(AgcDriver::VulkanDevice& device, Recorder& recorder, cons
     std::puts("an exception from a hold that recorded nothing keeps the batch an earlier hold left open");
 }
 
+[[noreturn]] void RefuseStage(const char* what) {
+    try {
+        throw std::runtime_error(what);
+    } catch (const std::exception& error) {
+        AgcDriver::DriverDetail::RefuseDraw(0, error);
+    }
+}
+
 void RecordedBeforeRecoverableRefusal(AgcDriver::VulkanDevice& device, Recorder& recorder, const GuestBlock& filled, const GuestBlock& labelled) {
     const auto refuse = [&](const std::function<void()>& raise, std::uint32_t value, const std::string& what) {
         SyncLocked(recorder);
@@ -267,7 +275,7 @@ void RecordedBeforeRecoverableRefusal(AgcDriver::VulkanDevice& device, Recorder&
     refuse([] { AgcDriver::DriverDetail::RefuseCompilePending("injected compile pending"); }, Pattern + 7u, "compile pending");
     refuse([] {
         Recorder::SettleHold();
-        throw AgcDriver::DriverDetail::RefusedDraw(0, "injected refused draw");
+        RefuseStage("injected refused draw");
     }, Pattern + 8u, "refused draw");
     SyncLocked(recorder);
     const auto submitted = recorder.Submissions();
@@ -276,14 +284,24 @@ void RecordedBeforeRecoverableRefusal(AgcDriver::VulkanDevice& device, Recorder&
         Require(Fill(device, filled, Uniform(Pattern + 9u)), "the fill before the settled stage was not recorded");
         Recorder::SettleHold();
         Require(Fill(device, labelled, Uniform(Pattern + 9u)), "the fill inside the refused stage was not recorded");
-        throw AgcDriver::DriverDetail::RefusedDraw(0, "injected refused draw");
+        RefuseStage("injected refused draw");
     });
     Require(reason == "injected refused draw", "the refused stage threw '" + reason + "'");
     Require(!recorder.Recording(), "a draw refused after its stage recorded kept the batch");
     RequireRefused([&] { SyncLocked(recorder); }, UnwoundFailure, "a sync after a draw refused after its stage recorded");
     RequireRefused([&] { device.WaitIdle(); }, UnwoundFailure, "a device wait after a draw refused after its stage recorded");
     Require(recorder.Submissions() == submitted && filled.First() != Pattern + 9u && labelled.First() != Pattern + 9u, "the batch of a draw refused after its stage recorded was submitted");
-    std::puts("a draw refused before it recorded keeps a fill and a label recorded outside any operation earlier in the same hold, and a draw refused after its stage recorded abandons the batch");
+    const bool unconverted = [] {
+        try {
+            RefuseStage("injected stage failure on a failed recorder");
+        } catch (const AgcDriver::DriverDetail::RefusedDraw&) {
+            return false;
+        } catch (const std::runtime_error& error) {
+            return std::string_view(error.what()) == "injected stage failure on a failed recorder";
+        }
+    }();
+    Require(unconverted, "a stage failure on a recorder that failed for good became a skipped draw");
+    std::puts("a draw refused before it recorded keeps a fill and a label recorded outside any operation earlier in the same hold, a draw refused after its stage recorded abandons the batch, and a stage failure on a failed recorder stays unconverted");
 }
 
 void FailedCopyNote(AgcDriver::VulkanDevice& device, Recorder& recorder, const GuestBlock& source, const GuestBlock& destination) {
