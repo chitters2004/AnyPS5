@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "VulkanTestDevice.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -19,6 +20,7 @@ namespace {
 
 using AgcDriver::Graphics::Require;
 alignas(256) std::array<std::byte, 1024> Pixels{};
+alignas(256) std::array<std::byte, 1024> Accepted{};
 alignas(256) std::array<std::uint32_t, 64> Source{};
 alignas(256) constexpr std::array<std::uint32_t, 16> VertexCode{
     0x7e000d05u, 0x080200f4u, 0x10020300u, 0x100202f4u, 0x060202f3u, 0x060400f3u, 0x10040500u, 0x060404f3u,
@@ -33,7 +35,12 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
     commands.insert(commands.end(), payload);
 }
 
-void Draw(const std::array<std::uint32_t, 4>& descriptor, std::uint32_t* label = nullptr, std::uint32_t* before = nullptr) {
+void AppendLabel(std::vector<std::uint32_t>& commands, std::uint32_t* label, std::uint32_t value) {
+    const auto address = reinterpret_cast<std::uintptr_t>(label);
+    Append(commands, 0x37, {0x00100200u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), value});
+}
+
+void AppendDraw(std::vector<std::uint32_t>& commands, const std::array<std::uint32_t, 4>& descriptor, std::byte* target) {
     const auto vertex = reinterpret_cast<std::uintptr_t>(VertexCode.data());
     const auto pixel = reinterpret_cast<std::uintptr_t>(PixelCode.data());
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
@@ -62,25 +69,25 @@ void Draw(const std::array<std::uint32_t, 4>& descriptor, std::uint32_t* label =
         {0x008, static_cast<std::uint32_t>(pixel >> 8u)}, {0x009, static_cast<std::uint32_t>(pixel >> 40u)}, {0x00b, 4u << 1u},
         {0x00c, descriptor[0]}, {0x00d, descriptor[1]}, {0x00e, descriptor[2]}, {0x00f, descriptor[3]},
     };
-    std::vector<std::uint32_t> commands;
-    if (before != nullptr) {
-        const auto address = reinterpret_cast<std::uintptr_t>(before);
-        Append(commands, 0x37, {0x00100200u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 5u});
-    }
     Append(commands, 0x79, {0x242, 4});
     for (const auto& [offset, value] : context) Append(commands, 0x69, {offset, value});
     for (const auto& [offset, value] : shader) Append(commands, 0x76, {offset, value});
-    const auto color = reinterpret_cast<std::uintptr_t>(Pixels.data());
+    const auto color = reinterpret_cast<std::uintptr_t>(target);
     Append(commands, 0x69, {0x318, static_cast<std::uint32_t>(color >> 8u)});
     Append(commands, 0x69, {0x390, static_cast<std::uint32_t>(color >> 40u)});
     Append(commands, 0x2d, {3, 2});
-    if (label != nullptr) {
-        const auto address = reinterpret_cast<std::uintptr_t>(label);
-        Append(commands, 0x37, {0x00100200u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 7u});
-    }
+}
+
+void Submit(std::vector<std::uint32_t>& commands) {
     Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&packet) == 0, "unsupported buffer type draw submission failed");
     AgcDriverWaitIdle_nid_postfix();
+}
+
+void Draw(const std::array<std::uint32_t, 4>& descriptor) {
+    std::vector<std::uint32_t> commands;
+    AppendDraw(commands, descriptor, Pixels.data());
+    Submit(commands);
 }
 
 void NamesShaderAndDescriptor() {
@@ -106,14 +113,24 @@ void NamesShaderAndDescriptor() {
 void SkipsRefusedDraw() {
     const auto address = reinterpret_cast<std::uintptr_t>(Source.data());
     const std::array<std::uint32_t, 4> descriptor{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), sizeof(Source), 0xa1b00facu};
+    const std::array<std::uint32_t, 4> accepted{descriptor[0], descriptor[1], descriptor[2], descriptor[3] & 0x3fffffffu};
     alignas(8) static std::uint32_t label = 0;
     alignas(8) static std::uint32_t before = 0;
+    Source.fill(std::bit_cast<std::uint32_t>(1.0f));
     for (int submission = 0; submission < 2; ++submission) {
         label = 0;
         before = 0;
-        Draw(descriptor, &label, &before);
-        Require(before == 5u, "the packet before a skipped refused draw was not executed");
+        Accepted.fill(std::byte{0});
+        std::vector<std::uint32_t> commands;
+        AppendDraw(commands, accepted, Accepted.data());
+        AppendLabel(commands, &before, 5u);
+        AppendDraw(commands, descriptor, Pixels.data());
+        AppendLabel(commands, &label, 7u);
+        Submit(commands);
+        Require(before == 5u, "the label between a drawn and a skipped refused draw was not written");
         Require(label == 7u, "the packet after a skipped refused draw was not executed");
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Accepted.data()), Accepted.size());
+        Require(std::any_of(Accepted.begin(), Accepted.end(), [](std::byte byte) { return byte != std::byte{0}; }), "the draw before a skipped refused draw did not write its color target");
     }
     for (const auto byte : Pixels) Require(byte == std::byte{0}, "a skipped refused draw wrote its color target");
 }
