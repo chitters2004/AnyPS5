@@ -5221,17 +5221,27 @@ void Recorder::refuseAfterFailure() {
 }
 
 void Recorder::discardUnwound() noexcept {
-    const auto hold = GuestMemory::GpuMutex().Hold();
+    static_cast<void>(abandonUnsettled(GuestMemory::GpuMutex().Hold(), nullptr));
+}
+
+bool Recorder::AbandonUnsettledHold(const std::exception_ptr& error) noexcept {
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) return false;
+    return abandonUnsettled(GuestMemory::GpuMutex().Hold(), error);
+}
+
+bool Recorder::abandonUnsettled(std::uint64_t hold, const std::exception_ptr& error) noexcept {
+    bool abandoned = false;
     for (;;) {
         Recorder* unwound = nullptr;
         {
             std::lock_guard lock(liveRecordersMutex);
             const auto found = std::find_if(liveRecorders.begin(), liveRecorders.end(), [hold](const Recorder* recorder) { return recorder->changedHold == hold && recorder->batchChanges != recorder->settledChanges; });
-            if (found == liveRecorders.end()) return;
+            if (found == liveRecorders.end()) return abandoned;
             unwound = *found;
             unwound->changedHold = 0;
         }
-        unwound->AbandonOpen(unwound->unwoundFailure);
+        unwound->AbandonOpen(error != nullptr ? error : unwound->unwoundFailure);
+        abandoned = true;
     }
 }
 

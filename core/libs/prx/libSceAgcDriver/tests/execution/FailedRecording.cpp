@@ -279,17 +279,23 @@ void RecordedBeforeRecoverableRefusal(AgcDriver::VulkanDevice& device, Recorder&
     }, Pattern + 8u, "refused draw");
     SyncLocked(recorder);
     const auto submitted = recorder.Submissions();
+    bool skipped = false;
     const auto reason = Escape([&] {
         std::lock_guard gpu(Gpu());
         Require(Fill(device, filled, Uniform(Pattern + 9u)), "the fill before the settled stage was not recorded");
         Recorder::SettleHold();
         Require(Fill(device, labelled, Uniform(Pattern + 9u)), "the fill inside the refused stage was not recorded");
-        RefuseStage("injected refused draw");
+        try {
+            RefuseStage("injected refused draw");
+        } catch (const AgcDriver::DriverDetail::RefusedDraw&) {
+            skipped = true;
+            throw;
+        }
     });
-    Require(reason == "injected refused draw", "the refused stage threw '" + reason + "'");
+    Require(reason == "injected refused draw" && !skipped, "the refused stage threw '" + reason + "'" + (skipped ? " as a skipped draw" : ""));
     Require(!recorder.Recording(), "a draw refused after its stage recorded kept the batch");
-    RequireRefused([&] { SyncLocked(recorder); }, UnwoundFailure, "a sync after a draw refused after its stage recorded");
-    RequireRefused([&] { device.WaitIdle(); }, UnwoundFailure, "a device wait after a draw refused after its stage recorded");
+    RequireRefused([&] { SyncLocked(recorder); }, "injected refused draw", "a sync after a draw refused after its stage recorded");
+    RequireRefused([&] { device.WaitIdle(); }, "injected refused draw", "a device wait after a draw refused after its stage recorded");
     Require(recorder.Submissions() == submitted && filled.First() != Pattern + 9u && labelled.First() != Pattern + 9u, "the batch of a draw refused after its stage recorded was submitted");
     const bool unconverted = [] {
         try {

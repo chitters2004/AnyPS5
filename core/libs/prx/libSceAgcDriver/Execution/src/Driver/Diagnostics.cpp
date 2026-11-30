@@ -29,6 +29,7 @@ void RefuseCompilePending(const char* what) {
 
 void RefuseDraw(std::uint64_t address, const std::exception& error) {
     if (const auto* recorder = Graphics::Recorder::Active(); recorder != nullptr && recorder->Failure() != nullptr) throw;
+    if (Graphics::Recorder::AbandonUnsettledHold(std::current_exception())) throw;
     throw RefusedDraw(address, error.what());
 }
 

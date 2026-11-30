@@ -383,6 +383,7 @@ public:
     std::exception_ptr Failure() const;
     static void RefuseOnFailedDevice(VkDevice device);
     static void SettleHold() noexcept;
+    static bool AbandonUnsettledHold(const std::exception_ptr& error) noexcept;
     class Operation {
     public:
         explicit Operation(Recorder* recorder) noexcept : recorder(recorder), entry(recorder != nullptr ? recorder->batchChanges : 0) {}
@@ -1075,6 +1076,7 @@ private:
     void noteChange();
     void refuseAfterFailure();
     static void discardUnwound() noexcept;
+    static bool abandonUnsettled(std::uint64_t hold, const std::exception_ptr& error) noexcept;
     void flushDeferredDispatch();
     void runAfter(std::vector<std::function<void(Recorder&)>>& work);
     bool runConflict(std::span<const RunAccess> accesses) const;
