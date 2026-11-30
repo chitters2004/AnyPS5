@@ -586,6 +586,11 @@ void SettledOperations(const Context& context) {
         RecordOperation(recorder, buffer);
     }, "a refusal after operations on both sides of a sync in the same hold", 2);
     escape([](Recorder& recorder, const std::shared_ptr<HostBuffer>& buffer) {
+        RecordOutside(recorder, buffer);
+        recorder.Sync();
+        RecordOperation(recorder, buffer);
+    }, "a refusal after an operation that followed a sync of a recording outside any operation", 2);
+    escape([](Recorder& recorder, const std::shared_ptr<HostBuffer>& buffer) {
         RecordOperation(recorder, buffer);
         RecordOutside(recorder, buffer);
     }, "a refusal after a recording outside any operation", 0);

@@ -1705,6 +1705,7 @@ int FailedDraws(std::unique_ptr<AgcDriver::VulkanDevice> opened) {
     slopes.vertexMemory = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(vertexBlock.Address()));
     slopes.beforeReplay = [] {};
     Draw(*fixture.device, fixture.context, clearPass);
+    RefusedDrawKeepsBatch(*fixture.device, fixture.context, slopes, clearPass, true);
     fixture.setup = {clearPass};
     SweepAllocationFailures(fixture, slopes, true, false, "2x depth draw at custom sample locations replayed from its recipe");
     SweepAllocationFailures(fixture, slopes, true, true, "2x depth draw at custom sample locations replayed from its recipe");
