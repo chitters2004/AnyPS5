@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -236,6 +237,28 @@ void RefusalKeepsBatch(AgcDriver::VulkanDevice& device, Recorder& recorder, cons
     device.WaitIdle();
     Require(recorder.Submissions() == submitted + 1 && block.First() == Pattern + 3u, "the batch kept through a refusal did not run");
     std::puts("an exception from a hold that recorded nothing keeps the batch an earlier hold left open");
+}
+
+void RecordedBeforeRecoverableRefusal(AgcDriver::VulkanDevice& device, Recorder& recorder, const GuestBlock& filled, const GuestBlock& labelled) {
+    const auto refuse = [&](const std::function<void()>& raise, std::uint32_t value, const std::string& what) {
+        SyncLocked(recorder);
+        const auto submitted = recorder.Submissions();
+        const std::array<std::uint32_t, 1> label{value};
+        const auto reason = Escape([&] {
+            std::lock_guard gpu(Gpu());
+            Require(Fill(device, filled, Uniform(value)), what + ": the fill was not recorded");
+            Require(device.WriteLabelOnGpu(labelled.Address(), std::as_bytes(std::span(label)), value, 0, false) == 0, what + ": the label was not recorded on the GPU");
+            raise();
+        });
+        Require(reason == "injected " + what, what + ": the refusal threw '" + reason + "'");
+        Require(recorder.Recording() && recorder.Failure() == nullptr, what + ": a recoverable refusal discarded the fill and the label recorded before it in the same hold");
+        SyncLocked(recorder);
+        device.WaitIdle();
+        Require(recorder.Submissions() == submitted + 1 && filled.First() == value && labelled.First() == value, what + ": the batch kept through the refusal did not run the fill and the label");
+    };
+    refuse([] { AgcDriver::DriverDetail::RefuseCompilePending("injected compile pending"); }, Pattern + 7u, "compile pending");
+    refuse([] { AgcDriver::DriverDetail::RefuseDraw(0, "injected refused draw"); }, Pattern + 8u, "refused draw");
+    std::puts("a draw refused before it recorded keeps a fill and a label recorded outside any operation earlier in the same hold");
 }
 
 void FailedCopyNote(AgcDriver::VulkanDevice& device, Recorder& recorder, const GuestBlock& source, const GuestBlock& destination) {
@@ -595,7 +618,46 @@ void SettledOperations(const Context& context) {
         WaitIdle(context);
         Require(recorder.Submissions() == submitted && buffer->First() == 0, "the batch of an operation that failed after it recorded was submitted");
     }
-    std::puts("an exception that leaves the GPU mutex keeps a batch of finished operations and abandons one with any other recording, and an operation that fails after it recorded abandons its batch at once");
+    {
+        Recorder recorder(context, true);
+        auto buffer = std::make_shared<HostBuffer>(context);
+        SyncLocked(recorder);
+        const auto submitted = recorder.Submissions();
+        const auto reason = Escape([&] {
+            std::lock_guard gpu(Gpu());
+            Recorder::Operation outer(&recorder);
+            try {
+                RecordOperation(recorder, buffer);
+                throw std::runtime_error("injected outer failure");
+            } catch (...) {
+                Require(outer.Failed(), "an operation that failed after a nested one finished kept its batch");
+                throw;
+            }
+        });
+        Require(reason == "injected outer failure", "the outer operation threw '" + reason + "'");
+        RequireRefused([&] { SyncLocked(recorder); }, "injected outer failure", "a sync after an operation that failed after a nested one finished");
+        WaitIdle(context);
+        Require(recorder.Submissions() == submitted && buffer->First() == 0, "the batch of an operation that failed after a nested one finished was submitted");
+    }
+    {
+        Recorder settled(context, true);
+        Recorder unsettled(context, true);
+        auto kept = std::make_shared<HostBuffer>(context);
+        auto abandoned = std::make_shared<HostBuffer>(context);
+        SyncLocked(settled);
+        SyncLocked(unsettled);
+        const auto settledSubmitted = settled.Submissions();
+        const auto unsettledSubmitted = unsettled.Submissions();
+        const auto reason = Escape([&] {
+            std::lock_guard gpu(Gpu());
+            RecordOperation(settled, kept);
+            RecordOutside(unsettled, abandoned);
+            throw std::runtime_error("injected refusal");
+        });
+        ExpectAbandoned(context, unsettled, unsettledSubmitted, *abandoned, reason, "injected refusal", "the recorder with a recording outside any operation, beside one with a finished operation in the same hold");
+        ExpectKept(context, settled, settledSubmitted + 1, *kept, reason, "injected refusal", "the recorder with a finished operation, beside one with a recording outside any operation in the same hold");
+    }
+    std::puts("an exception that leaves the GPU mutex keeps a batch of finished operations and abandons one with any other recording, and an operation that fails after it recorded abandons its batch at once, per recorder and through nested operations");
 }
 
 void LaterCallbacksAfterFailure(const Context& context) {
@@ -606,7 +668,7 @@ void LaterCallbacksAfterFailure(const Context& context) {
         auto buffer = std::make_shared<HostBuffer>(context);
         bool later = false;
         std::uint64_t submitted = 0;
-        const auto reason = Escape([&] {
+        {
             std::lock_guard gpu(Gpu());
             buffer->RecordFill(recorder.Commands());
             recorder.Keep(buffer);
@@ -614,10 +676,11 @@ void LaterCallbacksAfterFailure(const Context& context) {
             recorder.DeferDispatchBarrier(1, owners, {});
             recorder.AfterRun([](Recorder&) { throw std::runtime_error("injected first after-run failure"); });
             recorder.AfterRun([&later](Recorder&) { later = true; });
-            recorder.Submit();
-        });
-        Require(reason == "injected first after-run failure", "the submit whose first run callback failed threw '" + reason + "'");
-        Require(!later, "a run callback ran after an earlier one failed");
+            const auto reason = Escape([&] { static_cast<void>(recorder.Commands()); });
+            Require(reason == "injected first after-run failure", "the recording whose first run callback failed threw '" + reason + "'");
+            Require(!later, "a run callback ran after an earlier one failed");
+            Require(!recorder.Recording(), "the batch whose first run callback failed was still open before the GPU mutex was released");
+        }
         RequireRefused([&] { SyncLocked(recorder); }, "injected first after-run failure", "a sync after the batch whose first run callback failed");
         WaitIdle(context);
         Require(recorder.Submissions() == submitted && buffer->First() == 0, "the batch whose first run callback failed was submitted");
@@ -631,7 +694,7 @@ void LaterCallbacksAfterFailure(const Context& context) {
         auto buffer = std::make_shared<HostBuffer>(context);
         bool later = false;
         std::uint64_t submitted = 0;
-        const auto reason = Escape([&] {
+        {
             std::lock_guard gpu(Gpu());
             buffer->RecordFill(recorder.Commands());
             recorder.Keep(buffer);
@@ -644,10 +707,11 @@ void LaterCallbacksAfterFailure(const Context& context) {
             recorder.LeaveRenderPassOpen(1, Recorder::NoTiming, false, {});
             recorder.AfterRenderPass([](Recorder&) { throw std::runtime_error("injected first after-pass failure"); });
             recorder.AfterRenderPass([&later](Recorder&) { later = true; });
-            recorder.Submit();
-        });
-        Require(reason == "injected first after-pass failure", "the submit whose first pass callback failed threw '" + reason + "'");
-        Require(!later, "a render pass callback ran after an earlier one failed");
+            const auto reason = Escape([&] { static_cast<void>(recorder.Commands()); });
+            Require(reason == "injected first after-pass failure", "the recording whose first pass callback failed threw '" + reason + "'");
+            Require(!later, "a render pass callback ran after an earlier one failed");
+            Require(!recorder.Recording(), "the batch whose first pass callback failed was still open before the GPU mutex was released");
+        }
         RequireRefused([&] { SyncLocked(recorder); }, "injected first after-pass failure", "a sync after the batch whose first pass callback failed");
         WaitIdle(context);
         Require(recorder.Submissions() == submitted && buffer->First() == 0, "the batch whose first pass callback failed was submitted");
@@ -981,6 +1045,12 @@ int Run(std::string_view mode) {
                 imported(on, with, first);
                 RefusalKeepsBatch(on, with, first);
                 on.WaitIdle();
+            });
+            onNewDevice("recorded before refusal", [&](AgcDriver::VulkanDevice& on, Recorder& with) {
+                GuestBlock first, second;
+                imported(on, with, first);
+                imported(on, with, second);
+                RecordedBeforeRecoverableRefusal(on, with, first, second);
             });
             onNewDevice("copy", [&](AgcDriver::VulkanDevice& on, Recorder& with) {
                 GuestBlock first, second;
