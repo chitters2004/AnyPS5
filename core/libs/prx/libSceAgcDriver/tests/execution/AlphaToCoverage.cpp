@@ -1,4 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#ifndef _WIN32
+#include <execinfo.h>
+#include <unistd.h>
+#endif
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
@@ -1824,6 +1828,16 @@ const char* DccComparedImportTests(AgcDriver::VulkanDevice& device, std::uint32_
 #endif
 
 int main(int argc, char** argv) {
+#ifndef _WIN32
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::set_terminate([] {
+        void* frames[64];
+        const int count = backtrace(frames, 64);
+        std::fputs("DIAG terminate backtrace:\n", stderr);
+        backtrace_symbols_fd(frames, count, 2);
+        std::abort();
+    });
+#endif
     try {
         std::unique_lock setup(AgcDriver::GuestMemory::GpuMutex(), std::defer_lock);
         if (argc == 2 && (std::string_view(argv[1]) == "--dcc-unwatch" || std::string_view(argv[1]) == "--dcc-publish-gate" || std::string_view(argv[1]) == "--resolve-publication-order")) setup.lock();
