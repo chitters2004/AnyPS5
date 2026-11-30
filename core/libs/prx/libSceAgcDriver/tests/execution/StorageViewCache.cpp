@@ -66,6 +66,7 @@ PFN_vkDestroyImageView originalDestroyView = nullptr;
 std::atomic<long> liveViews{0};
 std::atomic<bool> failNextView{false};
 std::atomic<long> failViewAt{0};
+bool deviceFailed = false;
 std::atomic<long> elementViews{0};
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateView(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* callbacks, VkImageView* view) {
@@ -335,7 +336,31 @@ bool ExerciseUpload(const Fixture& fixture) {
         Balanced(fixture, before, at);
     }
 #endif
-    std::printf("%s: %zu failed vkCreateImageView calls and %zu failed allocations each left no view behind\n", name, views, cases);
+    if (views != 0) {
+        const auto before = liveViews.load();
+        failViewAt = static_cast<long>(views);
+        std::string reason;
+        try {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            fixture.Make(0);
+        } catch (const std::exception& error) {
+            reason = error.what();
+        }
+        failViewAt = 0;
+        const auto at = std::string(name) + ", failing the last view outside the GPU mutex";
+        if (reason.empty()) Fail(at + ": the failure was not reported");
+        std::string refusal;
+        try {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            fixture.device.WaitIdle();
+        } catch (const std::exception& error) {
+            refusal = error.what();
+        }
+        deviceFailed = true;
+        if (refusal != "recorder: a recording that failed part-way abandoned its batch") Fail(at + ": a device wait after the upload abandoned its batch threw '" + refusal + "' instead of the abandoned batch's failure");
+        if (const auto left = SettledViewsSince(before); left > 0) Fail(at + ": " + std::to_string(left) + " image views outlived the abandoned upload");
+    }
+    std::printf("%s: %zu failed vkCreateImageView calls and %zu failed allocations each left no view behind, and an upload failure that leaves the GPU mutex fails the device for good\n", name, views, cases);
     return true;
 }
 
@@ -395,7 +420,7 @@ void Run(AgcDriver::VulkanDevice& device) {
     ran += ExerciseUpload(fixture) ? 1 : 0;
     std::printf("%zu of %zu cases ran\n", ran, total);
     gpu.lock();
-    device.WaitIdle();
+    if (!deviceFailed) device.WaitIdle();
 }
 
 }
