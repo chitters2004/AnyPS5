@@ -13965,6 +13965,48 @@ void pipelineStoreLazyBufferPoolTests() {
     Require(mock.live == 0, "lazy buffer pool pipeline tests leaked Vulkan objects");
 }
 
+void pipelineStoreDeviceSweepTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto base = mockContext();
+    base.graphicsPipelineLibrary = true;
+    base.pipelineLinkTimeOptimization = false;
+    base.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    const auto device = [&] {
+        auto context = base;
+        context.device = makeHandle<VkDevice>();
+        context.bufferPool.reset();
+        static_cast<void>(GetBufferPool(context));
+        return context;
+    };
+    auto first = device();
+    auto second = device();
+    auto replaced = device();
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 211;
+    fragment.variantId = 212;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    std::array<std::uint32_t, 1> mainKey{41}, fragmentKey{42};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    const auto cached = [&](const Context& context) { return CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders); };
+    auto kept = cached(first);
+    static_cast<void>(cached(replaced));
+    replaced.bufferPool.reset();
+    const auto created = mock.pipelineCreateCount;
+    auto other = cached(second);
+    Require(mock.pipelineCreateCount > created && PipelineStoreTotals().cached == 2, "a pipeline of a second live device did not replace only the entry of a device that is gone (" + std::to_string(PipelineStoreTotals().cached) + " cached)");
+    const auto built = mock.pipelineCreateCount;
+    Require(cached(first) == kept && mock.pipelineCreateCount == built, "a pipeline of a second live device dropped the first device's cached pipeline");
+    Require(cached(second) == other && mock.pipelineCreateCount == built, "the second device's cached pipeline was dropped");
+    ClearCachedPipelines(first.device);
+    ClearCachedPipelines(second.device);
+    Require(PipelineStoreTotals().cached == 0, "clearing both live devices left pipelines in the store");
+    kept.reset();
+    other.reset();
+}
+
 void pipelineDeferredBuildTests() {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
@@ -15286,6 +15328,11 @@ int main(int argc, char** argv) {
             std::cout << "cached pipelines survive lazy buffer pool creation\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-device-sweep") {
+            pipelineStoreDeviceSweepTests();
+            std::cout << "a pipeline of one live device keeps another live device's cached pipelines and drops a gone device's\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--copy-input-failure-lifetime") {
             copyInputFailureLifetimeTests();
             return 0;
@@ -15595,6 +15642,7 @@ int main(int argc, char** argv) {
         stateTests();
         unitFlagsTests();
         pipelineStoreLazyBufferPoolTests();
+        pipelineStoreDeviceSweepTests();
         retainedPixelStageTests();
         pipelineLibrarySetTests();
         pipelineLibraryClearWaitsForBuildTests();
