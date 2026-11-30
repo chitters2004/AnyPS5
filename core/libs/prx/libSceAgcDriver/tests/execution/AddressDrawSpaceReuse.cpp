@@ -176,13 +176,16 @@ public:
     }
 
     ~Pages() {
-        try {
-            AgcDriver::Graphics::StorageTexture::FlushPending(Address(), bytes, nullptr, "test release");
-        } catch (...) {
-            const auto* recorder = AgcDriver::Graphics::Recorder::Active();
-            if (recorder == nullptr || recorder->Failure() == nullptr || std::current_exception() != recorder->Failure()) std::terminate();
-        }
-        if (registered) GuestAllocations::Mutation().Remove(data);
+        const auto afterFailedDevice = [](const auto& release) noexcept {
+            try {
+                release();
+            } catch (...) {
+                const auto* recorder = AgcDriver::Graphics::Recorder::Active();
+                if (recorder == nullptr || recorder->Failure() == nullptr || std::current_exception() != recorder->Failure()) std::terminate();
+            }
+        };
+        afterFailedDevice([&] { AgcDriver::Graphics::StorageTexture::FlushPending(Address(), bytes, nullptr, "test release"); });
+        if (registered) afterFailedDevice([&] { GuestAllocations::Mutation().Remove(data); });
 #ifdef _WIN32
         if (watched) {
             GuestArena::GuestArenaReset_nid_postfix(data, bytes);
