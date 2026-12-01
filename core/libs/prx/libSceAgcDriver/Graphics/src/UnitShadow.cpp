@@ -919,7 +919,7 @@ std::vector<ShadowRun> ShadowSources(const Context& context, const HostImport& i
     return result;
 }
 
-void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> ranges, std::uint64_t generation) {
+void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> ranges, std::uint64_t generation, ShadowMarks* marks) {
     if (!UnitShadowEnabled() || ranges.empty() || generation == 0) return;
     auto& registry = Registry();
     std::uint64_t bytes = 0;
@@ -928,6 +928,19 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
         std::lock_guard lock(registry.mutex);
         const auto shadow = find(registry, import);
         if (shadow == nullptr) return;
+        if (marks != nullptr) {
+            auto& journal = marks->shadows.emplace_back(ShadowMarks::Shadow{shadow, generation, {}});
+            for (const auto& [begin, end, slab] : ranges) {
+                if (end <= begin) continue;
+                for (auto unit = shadow->UnitOf(begin); unit <= shadow->UnitOf(end - 1); ++unit) {
+                    const auto& current = shadow->slabs[static_cast<std::size_t>(unit / SlabUnits())];
+                    if (current == nullptr || current != slab) continue;
+                    journal.units.push_back({unit, shadow->generation[unit], shadow->published[unit], shadow->produced[unit]});
+                }
+            }
+            std::sort(journal.units.begin(), journal.units.end(), [](const ShadowMarks::Unit& left, const ShadowMarks::Unit& right) { return left.unit < right.unit; });
+            journal.units.erase(std::unique(journal.units.begin(), journal.units.end(), [](const ShadowMarks::Unit& left, const ShadowMarks::Unit& right) { return left.unit == right.unit; }), journal.units.end());
+        }
         const auto present = Recorder::Presents();
         bool turnedLive = false;
         for (const auto& [begin, end, slab] : ranges) {
@@ -966,6 +979,38 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
     Stats().retiledBytes.fetch_add(bytes, std::memory_order_relaxed);
     // The resource cache's pending memos (fastRevalidate) must see the change of the surface's
     // source, as they see a write-back.
+    StorageTexture::BumpPendingSerial();
+}
+
+void UnmarkShadowed(ShadowMarks& marks) noexcept {
+    if (marks.shadows.empty()) return;
+    auto& registry = Registry();
+    bool changed = false;
+    {
+        std::lock_guard lock(registry.mutex);
+        for (auto journal = marks.shadows.rbegin(); journal != marks.shadows.rend(); ++journal) {
+            const auto shadow = std::static_pointer_cast<UnitShadow>(journal->shadow.lock());
+            if (shadow == nullptr) continue;
+            const auto registered = registry.byBase.find(shadow->importBase);
+            if (registered == registry.byBase.end() || registered->second != shadow) continue;
+            for (auto& kept : journal->units) {
+                if (shadow->generation[kept.unit] != journal->generation) continue;
+                const bool wasLive = shadow->Live(kept.unit);
+                shadow->generation[kept.unit] = kept.generation;
+                shadow->published[kept.unit] = kept.published;
+                shadow->produced[kept.unit] = std::move(kept.produced);
+                const bool live = shadow->Live(kept.unit);
+                if (wasLive != live) {
+                    if (live) ++shadow->liveUnits;
+                    else --shadow->liveUnits;
+                }
+                changed = true;
+            }
+        }
+        marks.shadows.clear();
+    }
+    if (!changed) return;
+    liveChanged();
     StorageTexture::BumpPendingSerial();
 }
 

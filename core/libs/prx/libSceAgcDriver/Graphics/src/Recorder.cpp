@@ -5737,9 +5737,9 @@ void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
     } else {
         std::fprintf(stderr, "[samples] %zu occlusion samples folded by a discarded batch are lost: no capacity was reserved to restore them\n", batch->foldedSamples.size());
     }
-    for (auto& action : batch->discards) {
+    for (auto action = batch->discards.rbegin(); action != batch->discards.rend(); ++action) {
         try {
-            action();
+            (*action)();
         } catch (const std::exception& error) {
             std::fprintf(stderr, "[recorder] a discarded batch's discard action failed: %s\n", error.what());
         } catch (...) {

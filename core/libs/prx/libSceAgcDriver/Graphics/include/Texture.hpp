@@ -734,6 +734,19 @@ private:
     void cancelStoredSave(std::uint32_t unit);
     void cancelStoredSaves();
     void releaseUnheldOriginal();
+    struct WriteBackUndo {
+        std::vector<std::uint32_t> stored;
+        std::vector<std::uint32_t> saveUnits;
+        std::vector<bool> held;
+        ShadowMarks shadowed;
+        std::uint64_t ticket = 0;
+        bool armed = false;
+        bool holds = false;
+    };
+    std::shared_ptr<WriteBackUndo> registerWriteBack(const std::vector<bool>& layers, const std::vector<std::uint32_t>& saveUnits);
+    void armWriteBack(WriteBackUndo& writeBack) noexcept;
+    void completeWriteBack(WriteBackUndo& writeBack);
+    void undoWriteBack(WriteBackUndo& writeBack);
     // Lets the batches holding the saves of the units `layers` selects (every unit for none) complete.
     void awaitStoredSave(const std::vector<bool>* layers);
     bool unitSettled(std::uint32_t unit) const;
@@ -1060,6 +1073,7 @@ private:
     std::shared_ptr<Buffer> savedBytes;
     std::vector<std::uint64_t> savedTicket;
     std::uint64_t lastSaveTicket = 0;
+    std::uint32_t undoHolds = 0;
     std::vector<bool> baselineDue;
     std::atomic<bool> anyBaselineDue{false};
     std::vector<std::uint64_t> rebaseTicket;

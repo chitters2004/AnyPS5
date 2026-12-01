@@ -14870,13 +14870,23 @@ void discardActionTests(const Device& device) {
     CoverPass cover(context);
     int completed = 0;
     int discarded = 0;
+    std::vector<int> undone;
     cover.Draw(recorder);
     recorder.OnComplete([&] { ++completed; });
-    recorder.OnDiscard([&] { ++discarded; });
+    recorder.OnDiscard([&] {
+        ++discarded;
+        undone.push_back(1);
+    });
     recorder.OnDiscard([] { throw std::runtime_error("injected discard action failure"); });
-    recorder.OnDiscard([&] { ++discarded; });
+    recorder.OnDiscard([&] {
+        ++discarded;
+        undone.push_back(2);
+    });
     recorder.OnDiscard([] { throw 7; });
-    recorder.OnDiscard([&] { ++discarded; });
+    recorder.OnDiscard([&] {
+        ++discarded;
+        undone.push_back(3);
+    });
     bool changed = false;
     Recorder::FailNextDiscardRegistrationsForTest(1);
     bool refused = false;
@@ -14887,7 +14897,10 @@ void discardActionTests(const Device& device) {
     }
     Recorder::FailNextDiscardRegistrationsForTest(0);
     Require(refused && !changed, "a change was made although registering its discard action failed");
-    recorder.ChangeUndoneOnDiscard([&] { changed = true; }, [&] { ++discarded; });
+    recorder.ChangeUndoneOnDiscard([&] { changed = true; }, [&] {
+        ++discarded;
+        undone.push_back(4);
+    });
     Require(changed, "a change with a registered discard action was not made");
     Recorder::FailNextSubmitsForTest(1);
     bool failed = false;
@@ -14900,6 +14913,7 @@ void discardActionTests(const Device& device) {
     Require(failed, "a batch with discard actions was submitted past an injected failure");
     recorder.Sync();
     Require(discarded == 4 && completed == 0, "a discarded batch ran " + std::to_string(discarded) + " of its 4 discard actions around two failing ones and " + std::to_string(completed) + " completion actions");
+    Require(undone == std::vector<int>{4, 3, 2, 1}, "a discarded batch did not run its discard actions newest first");
     CoverPass next(context);
     next.Draw(recorder);
     recorder.OnComplete([&] { ++completed; });
