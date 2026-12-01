@@ -1087,6 +1087,7 @@ private:
     void finish(bool wait, int source, bool releaseNow = false);
     void discard(std::unique_ptr<Batch> batch) noexcept;
     static void runDiscards(Batch& batch) noexcept;
+    static void skipCompletions(Batch& batch) noexcept;
     void park(std::unique_ptr<Batch> batch) noexcept;
     void removeLabels(Batch& batch);
     void release(Batch& batch) noexcept;
