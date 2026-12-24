@@ -125,6 +125,13 @@ void CacheDistinctDraws(bool testMetadataBudget) {
         return;
     }
     const auto reused = Pass(commands);
+    for (const auto* c : {&start, &seen, &inserted, &reused}) {
+        std::cout << "cap-probe lookups " << c->lookups << " absent " << c->absent << " hits " << c->hits << " inserts " << c->inserts << " shape " << c->shapeUpdates << " unstable " << c->unstable << " present " << c->present << " dataHits " << c->dataHits << " stageData " << c->stageDataHits << " never " << c->absentNeverInserted << " evicted " << c->variantsEvicted << " regkey " << c->registerKeyLookups << "/" << c->registerKeyHits << " misses";
+        for (const auto m : c->misses) std::cout << ' ' << m;
+        std::cout << " vmisses";
+        for (const auto m : c->validationMisses) std::cout << ' ' << m;
+        std::cout << '\n';
+    }
     Require(reused.lookups - inserted.lookups == Draws, "the third pass made " + std::to_string(reused.lookups - inserted.lookups) + " draw-cache lookups, expected " + std::to_string(Draws));
     Require(reused.hits - inserted.hits == Draws, "the third pass over " + std::to_string(Draws) + " distinct draws made " + std::to_string(reused.hits - inserted.hits) + " draw-cache hits and " + std::to_string(reused.evictions - inserted.evictions) + " evictions; the default entry cap does not hold them");
     Require(inserted.inserts - start.inserts >= Draws - 1, "the first two passes inserted " + std::to_string(inserted.inserts - start.inserts) + " entries for " + std::to_string(Draws) + " distinct draws (" + std::to_string(seen.inserts - start.inserts) + " in the first)");
