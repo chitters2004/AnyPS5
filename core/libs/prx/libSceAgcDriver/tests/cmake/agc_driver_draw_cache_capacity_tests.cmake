@@ -9,4 +9,8 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_draw_cache_metadata_budget agc_driver_draw_cache_shared_result PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    foreach(repeat RANGE 1 300)
+        add_test(NAME agc_driver_draw_cache_capacity_rep_${repeat} COMMAND agc_driver_draw_cache_capacity_tests)
+        set_tests_properties(agc_driver_draw_cache_capacity_rep_${repeat} PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endforeach()
 endif()
