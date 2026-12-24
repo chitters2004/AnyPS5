@@ -821,6 +821,7 @@ void DrawPipeline::ReleaseRetired() {
 
 void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* site) {
     drainRequests[std::min<std::uint32_t>(opcode, 0x100)].fetch_add(1, std::memory_order_relaxed);
+    if (opcode == 0x15) std::fprintf(stderr, "[drain-probe] site=%s busy=%d\n", site != nullptr ? site : "none", Busy() ? 1 : 0);
     reasonRequests[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
     const bool finisherBusy = DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread();
     if ((finisherBusy || Busy()) && GuestMemory::GpuMutex().HeldByThisThread()) throw std::runtime_error("draw pipeline drain under the GPU lock (reason " + std::to_string(static_cast<unsigned>(reason)) + ", opcode " + std::to_string(opcode) + ")");
