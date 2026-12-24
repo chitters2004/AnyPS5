@@ -478,7 +478,7 @@ void FrameRecorder::stopAfterFailure(std::exception_ptr error) noexcept {
         if (state == State::Waiting) {
             GuestMemory::SetOwnStoreCompare(false);
             GuestMemory::SetLeftWatchCompare(false);
-            endGpuStores();
+            
             if (writer == nullptr) return;
             writer.reset();
             state = State::Done;
