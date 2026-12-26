@@ -491,7 +491,7 @@ jobs:
       - name: Install the build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev mesa-vulkan-drivers libvulkan1 vulkan-tools xz-utils
+          sudo apt-get install -y --no-install-recommends ninja-build libx11-dev libxext-dev libxrandr-dev libudev-dev libasound2-dev libpulse-dev mesa-vulkan-drivers libvulkan1 vulkan-tools xz-utils
           dpkg-query -W mesa-vulkan-drivers vulkan-tools
           grep -m1 '^model name' /proc/cpuinfo
           nproc
