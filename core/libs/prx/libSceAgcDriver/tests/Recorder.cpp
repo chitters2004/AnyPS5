@@ -20924,11 +20924,14 @@ void encodedSegmentFailureTest(const Device& device) {
     countedEndQuery = table.cmdEndQuery;
     table.cmdBeginQuery = &CountBeginQuery;
     table.cmdEndQuery = &CountEndQuery;
+    std::atomic<int> failures{0};
     Recorder recorder(context, false, &table, context.queueFamily);
+    struct ClearDelay {
+        ~ClearDelay() { CommandEncoder::SetDelayForTesting({}); }
+    } clearDelay;
     Require(recorder.Encodes(), "a recorder with a device table got no command encoder");
     recorder.CountSamples();
     const auto base = recorder.SamplesTotal();
-    std::atomic<int> failures{0};
     CommandEncoder::SetDelayForTesting([&] {
         if (failures.fetch_sub(1) > 0) throw std::runtime_error("injected replay failure");
     });
@@ -27543,6 +27546,10 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--encoded-segments-only") {
+            if (!device.Graphics()) {
+                std::cout << "skipped, the device has no graphics queue\n";
+                return 77;
+            }
             if (!device.GetContext().bufferDeviceAddress) {
                 std::cout << "skipped, the device lacks buffer device addresses\n";
                 return 77;
