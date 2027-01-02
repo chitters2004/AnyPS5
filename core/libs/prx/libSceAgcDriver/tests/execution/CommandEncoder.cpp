@@ -28,6 +28,7 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1379,8 +1380,6 @@ void ChunkPoolWaitsReachTheTrace() {
     const auto device = Handle<VkDevice>(0x53);
     const auto commands = Handle<VkCommandBuffer>(0x1600);
     constexpr std::uint32_t Windows = 64;
-    std::atomic<bool> release{false};
-    CommandEncoder::Statistics counts{};
     AgcDriver::PerformanceTrace::SetOverlayTotals(true);
     if (!AgcDriver::PerformanceTrace::OverlayTotals()) {
         std::cout << "a configured trace owns the totals: chunk pool wait tracing not tested\n";
@@ -1388,12 +1387,16 @@ void ChunkPoolWaitsReachTheTrace() {
     }
     AgcDriver::PerformanceTrace::BindThread("encoder test");
     const auto before = TracedEncoderWaits();
-    CommandEncoder::SetDelayForTesting([&] {
-        while (!release.load()) std::this_thread::yield();
-    });
+    CommandEncoder::Statistics held{};
+    CommandEncoder::Statistics drained{};
+    std::pair<std::uint64_t, std::uint64_t> atPool;
+    std::vector<CommandEncoder::SiteWaits> sites;
+    SetEnvironment("APS5_PROFILE_ENCODER", "1");
     {
         const auto attached = Attached(device, table);
         auto& encoder = *attached;
+        StalledReplay replay;
+        replay.StallNextPost();
         std::thread producer([&] {
             AgcDriver::PerformanceTrace::BindThread("encoder test producer");
             for (std::uint32_t index = 0; index < Windows; ++index) {
@@ -1402,19 +1405,26 @@ void ChunkPoolWaitsReachTheTrace() {
                 encoder.Close();
             }
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        release.store(true);
         producer.join();
+        held = encoder.Counts();
+        sites = encoder.WaitsBySite();
+        atPool = TracedEncoderWaits();
         encoder.Quiesce();
-        counts = encoder.Counts();
+        drained = encoder.Counts();
     }
-    CommandEncoder::SetDelayForTesting({});
+    SetEnvironment("APS5_PROFILE_ENCODER", "0");
     const auto after = TracedEncoderWaits();
     AgcDriver::PerformanceTrace::SetOverlayTotals(false);
-    const auto tracedWaits = after.first - before.first;
-    const auto tracedNs = after.second - before.second;
-    Require(Recorded(commands) == Windows && counts.waits != 0, "a producer held on the chunk pool recorded " + std::to_string(Recorded(commands)) + " of " + std::to_string(Windows) + " commands after " + std::to_string(counts.waits) + " waits");
-    Require(tracedWaits == counts.waits && tracedNs == counts.waitNs, "the trace holds " + std::to_string(tracedWaits) + " encoder waits over " + std::to_string(tracedNs) + " ns, but the encoder counted " + std::to_string(counts.waits) + " over " + std::to_string(counts.waitNs) + " ns");
+    const auto same = [&](const std::pair<std::uint64_t, std::uint64_t>& traced, const CommandEncoder::Statistics& counted, const std::string& when) {
+        const auto waits = traced.first - before.first;
+        const auto ns = traced.second - before.second;
+        Require(waits == counted.waits && ns == counted.waitNs, when + " the trace holds " + std::to_string(waits) + " encoder waits over " + std::to_string(ns) + " ns, but the encoder counted " + std::to_string(counted.waits) + " over " + std::to_string(counted.waitNs) + " ns");
+    };
+    const auto* pool = SiteOf(sites, CommandEncoder::WaitSite{CommandEncoder::Wait::ChunkPool, nullptr, 0});
+    Require(pool != nullptr && pool->waits != 0 && pool->waits == held.waits, "a producer held on the chunk pool counted other waits before the drain; sites:" + CommandEncoder::Report(sites, sites.size()));
+    same(atPool, held, "before the drain");
+    same(after, drained, "after the drain");
+    Require(Recorded(commands) == Windows, "a producer held on the chunk pool recorded " + std::to_string(Recorded(commands)) + " of " + std::to_string(Windows) + " commands");
 }
 
 void ReplayFailureNeedsNoAllocation() {
