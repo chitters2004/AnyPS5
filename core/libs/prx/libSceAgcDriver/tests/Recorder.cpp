@@ -19857,6 +19857,15 @@ void encoderPoolConstructionFailureTests(const Device& device) {
     realDestroyCommandPool = reinterpret_cast<PFN_vkDestroyCommandPool>(context.deviceProc(context.device, "vkDestroyCommandPool"));
     createdCommandPools.clear();
     destroyedCommandPools.clear();
+    std::array<DeviceFunctions, CommandEncoder::Slots> fillerTables{};
+    std::vector<std::unique_ptr<CommandEncoder>> fillers;
+    for (auto& filler : fillerTables) {
+        auto attached = CommandEncoder::Attach(context.device, filler);
+        if (attached == nullptr) break;
+        fillers.push_back(std::move(attached));
+    }
+    Require(!fillers.empty(), "no command encoder slot was free before a failed recorder construction");
+    fillers.pop_back();
     context.deviceProc = semaphorelessDeviceProc;
     std::string failure;
     try {
