@@ -757,20 +757,16 @@ PFN_vkVoidFunction deviceThunk(std::size_t id, std::string_view name, PFN_vkVoid
     return keyedThunks()[id];
 }
 
-const std::vector<std::pair<std::string_view, CommandId>>& sortedNames() {
-    static const auto sorted = [] {
-        std::vector<std::pair<std::string_view, CommandId>> names;
-        for (std::size_t index = 0; index < CommandCount; ++index) names.emplace_back(Names[index], static_cast<CommandId>(index));
-        std::sort(names.begin(), names.end());
-        return names;
-    }();
-    return sorted;
-}
+constexpr auto SortedNames = [] {
+    std::array<std::pair<std::string_view, CommandId>, CommandCount> names{};
+    for (std::size_t index = 0; index < CommandCount; ++index) names[index] = {Names[index], static_cast<CommandId>(index)};
+    std::sort(names.begin(), names.end());
+    return names;
+}();
 
 const std::pair<std::string_view, CommandId>* find(std::string_view name) noexcept {
-    const auto& names = sortedNames();
-    const auto found = std::lower_bound(names.begin(), names.end(), name, [](const auto& entry, std::string_view key) { return entry.first < key; });
-    return found != names.end() && found->first == name ? &*found : nullptr;
+    const auto found = std::lower_bound(SortedNames.begin(), SortedNames.end(), name, [](const auto& entry, std::string_view key) { return entry.first < key; });
+    return found != SortedNames.end() && found->first == name ? &*found : nullptr;
 }
 
 }
