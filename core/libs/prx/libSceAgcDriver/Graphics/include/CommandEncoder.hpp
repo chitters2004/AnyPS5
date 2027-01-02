@@ -168,7 +168,7 @@ public:
         inlinedCount.store(inlinedCount.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         return true;
     }
-    void StartSpan() noexcept;
+    void StartSpan(std::uint64_t generation = RuntimeSwitches::Generation()) noexcept;
     bool Quiet() const { return quiet; }
     void Quiesce(std::source_location where = std::source_location::current()) noexcept { Quiesce(WaitSite::At(Wait::Quiesce, where)); }
     void Quiesce(WaitSite site) noexcept;

@@ -1765,6 +1765,25 @@ void SwitchFlipEndsTheInlineSpan() {
     Require(!encoder.SpanWindow(), "a switch assigned its current value restarted an ended span");
 }
 
+void SwitchFlipBeforeTheSpanStartsEndsIt() {
+    Reset();
+    auto table = FakeTable();
+    AgcDriver::Graphics::DeviceDispatch dispatch{&table};
+    const auto attached = CommandEncoder::Attach(Handle<VkDevice>(0x4b), table, &dispatch);
+    Require(attached != nullptr, "no command encoder slot was free");
+    auto& encoder = *attached;
+    const auto id = AgcDriver::Graphics::RuntimeSwitch::NoAdaptiveEncoder;
+    const bool initial = AgcDriver::Graphics::RuntimeSwitches::Set(id);
+    const auto generation = AgcDriver::Graphics::RuntimeSwitches::Generation();
+    Require(!encoder.Admit(CommandEncoder::Handoff::Never), "a window was handed off with hand-off off");
+    AgcDriver::Graphics::RuntimeSwitches::Assign(id, !initial);
+    encoder.StartSpan(generation);
+    encoder.EndInline();
+    const bool granted = encoder.SpanWindow();
+    AgcDriver::Graphics::RuntimeSwitches::Assign(id, initial);
+    Require(!granted, "a switch flipped between choosing the hand-off and starting its span left the span on the previous arm");
+}
+
 void UnwindAfterASpanStillSettles() {
     Reset();
     auto table = FakeTable();
@@ -1908,6 +1927,7 @@ int main(int argc, char** argv) {
         HandoffIgnoresAnotherThreadsWaits();
         InlineSpansRunOnTheOriginalTable();
         SwitchFlipEndsTheInlineSpan();
+        SwitchFlipBeforeTheSpanStartsEndsIt();
         UnwindAfterASpanStillSettles();
         SecondEncoderOnATableIsRefused();
         ForeignCallsDuringSwaps();

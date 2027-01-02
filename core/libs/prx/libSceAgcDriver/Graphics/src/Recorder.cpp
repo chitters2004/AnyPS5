@@ -2614,6 +2614,7 @@ Recorder::Encoding Recorder::BeginEncoding(std::source_location where) {
     if (encoder == nullptr || open == nullptr) return Encoding::None;
     if (encoder->SpanWindow()) return Encoding::Span;
     if (!encoder->OpenOnThisThread()) {
+        const auto generation = RuntimeSwitches::Generation();
         const auto handoff = RuntimeSwitches::Set(RuntimeSwitch::NoRecordEncoder) ? CommandEncoder::Handoff::Never : RuntimeSwitches::Set(RuntimeSwitch::NoAdaptiveEncoder) ? CommandEncoder::Handoff::Always : CommandEncoder::Handoff::Adaptive;
         if (!encoder->Admit(handoff, where)) {
             try {
@@ -2622,7 +2623,7 @@ Recorder::Encoding Recorder::BeginEncoding(std::source_location where) {
                 encoder->EndInline();
                 throw;
             }
-            encoder->StartSpan();
+            encoder->StartSpan(generation);
             return Encoding::Inline;
         }
     }

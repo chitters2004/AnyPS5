@@ -723,11 +723,11 @@ bool CommandEncoder::Admit(Handoff handoff, std::source_location where) {
     return false;
 }
 
-void CommandEncoder::StartSpan() noexcept {
+void CommandEncoder::StartSpan(std::uint64_t generation) noexcept {
     const auto pending = std::exchange(pendingSpan, PendingSpan::None);
     spanRemaining = pending == PendingSpan::Forced ? SettledSpanMax : pending == PendingSpan::Settled ? policy.TakeSettled() : 0;
     if (spanRemaining == 0) return;
-    spanGeneration = RuntimeSwitches::Generation();
+    spanGeneration = generation;
     quiet = true;
     spanCount.store(spanCount.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
