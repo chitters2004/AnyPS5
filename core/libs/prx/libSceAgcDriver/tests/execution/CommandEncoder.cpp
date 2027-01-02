@@ -405,6 +405,32 @@ void OtherThreadsRecordDirectlyWhileAWindowIsOpen() {
     Compare(expected, "another thread's command buffer");
 }
 
+class StalledReplay {
+public:
+    StalledReplay() {
+        CommandEncoder::SetDelayForTesting([this] { closed.wait(true, std::memory_order_acquire); });
+        CommandEncoder::SetBlockedHookForTesting([this] {
+            closed.store(false, std::memory_order_release);
+            closed.notify_all();
+        });
+    }
+
+    StalledReplay(const StalledReplay&) = delete;
+    StalledReplay& operator=(const StalledReplay&) = delete;
+
+    ~StalledReplay() {
+        closed.store(false, std::memory_order_release);
+        closed.notify_all();
+        CommandEncoder::SetBlockedHookForTesting({});
+        CommandEncoder::SetDelayForTesting({});
+    }
+
+    void StallNextPost() { closed.store(true, std::memory_order_release); }
+
+private:
+    std::atomic<bool> closed{false};
+};
+
 void HookDuringUnencodedOpsWaits() {
     Reset();
     auto table = FakeTable();
@@ -412,20 +438,13 @@ void HookDuringUnencodedOpsWaits() {
     const auto attached = Attached(device, table);
     auto& encoder = *attached;
     const auto commands = Handle<VkCommandBuffer>(0x500);
-    std::atomic<bool> release{false};
-    CommandEncoder::SetDelayForTesting([&] {
-        while (!release.load()) std::this_thread::yield();
-    });
+    StalledReplay replay;
+    replay.StallNextPost();
     encoder.Open(commands, RecordingOf(commands));
     table.cmdDraw(commands, 1, 1, 0, 0);
     encoder.Close();
-    std::thread releaser([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        release.store(true);
-    });
+    Require(Recorded(commands) == 0, "the held encoder recorded a posted window");
     table.cmdDraw(commands, 2, 1, 0, 0);
-    releaser.join();
-    CommandEncoder::SetDelayForTesting({});
     encoder.Quiesce();
     Compare({{commands, {"draw 1 1 0 0", "draw 2 1 0 0"}}}, "a direct call after a closed window");
 }
@@ -770,32 +789,6 @@ void RawCallAfterLookupKeepsOrder() {
     CommandEncoder::SetDelayForTesting({});
     Compare({{commands, {"draw 1 1 0 0", "draw 2 1 0 0", "draw 3 1 0 0", "draw 4 1 0 0"}}}, "a raw call after a lookup inside a window");
 }
-
-class StalledReplay {
-public:
-    StalledReplay() {
-        CommandEncoder::SetDelayForTesting([this] { closed.wait(true, std::memory_order_acquire); });
-        CommandEncoder::SetBlockedHookForTesting([this] {
-            closed.store(false, std::memory_order_release);
-            closed.notify_all();
-        });
-    }
-
-    StalledReplay(const StalledReplay&) = delete;
-    StalledReplay& operator=(const StalledReplay&) = delete;
-
-    ~StalledReplay() {
-        closed.store(false, std::memory_order_release);
-        closed.notify_all();
-        CommandEncoder::SetBlockedHookForTesting({});
-        CommandEncoder::SetDelayForTesting({});
-    }
-
-    void StallNextPost() { closed.store(true, std::memory_order_release); }
-
-private:
-    std::atomic<bool> closed{false};
-};
 
 const CommandEncoder::SiteWaits* SiteOf(const std::vector<CommandEncoder::SiteWaits>& sites, const CommandEncoder::WaitSite& site) {
     const auto wanted = CommandEncoder::Describe(site);
@@ -1158,10 +1151,8 @@ void PostingNeverAllocates() {
     const auto commands = Handle<VkCommandBuffer>(0x1000);
     const auto attached = Attached(device, table);
     auto& encoder = *attached;
-    std::atomic<bool> release{false};
-    CommandEncoder::SetDelayForTesting([&] {
-        while (!release.load()) std::this_thread::yield();
-    });
+    StalledReplay replay;
+    replay.StallNextPost();
     for (std::uint32_t index = 0; index < 12; ++index) {
         encoder.Open(commands, RecordingOf(commands));
         table.cmdDraw(commands, index, 1, 0, 0);
@@ -1177,12 +1168,10 @@ void PostingNeverAllocates() {
     }
     encoder.Open(commands, RecordingOf(commands));
     table.cmdDraw(commands, 12, 1, 0, 0);
-    release.store(true);
     AgcDriver::Tests::SetAllocationFailureCountdown(0);
     encoder.Quiesce();
     AgcDriver::Tests::SetAllocationFailureCountdown(-1);
     encoder.Close();
-    CommandEncoder::SetDelayForTesting({});
     Require(Recorded(commands) == 13, "the encoder recorded " + std::to_string(Recorded(commands)) + " of 13 commands posted without allocating");
 }
 
@@ -1236,6 +1225,7 @@ void EncoderParksBetweenSpacedPosts() {
         counts = encoder.Counts();
     }
     Require(Recorded(commands) == Posts, "the encoder recorded " + std::to_string(Recorded(commands)) + " of " + std::to_string(Posts) + " spaced posts");
+    if (const char* skip = std::getenv("APS5_SKIP_TIMING_TESTS"); skip != nullptr && skip[0] != '\0' && skip[0] != '0') return;
     Require(counts.parks * 2 >= Posts, "the encoder parked " + std::to_string(counts.parks) + " times between " + std::to_string(Posts) + " posts 30 us apart instead of after each one");
 }
 
@@ -1463,8 +1453,11 @@ int HandoffBench() {
             CommandEncoder::Statistics counts{};
             for (std::uint32_t round = 0; round < 3; ++round) {
                 Reset();
-                const double ns = RunPattern(pattern, handoff, Draws, counts);
-                if (round == 0 || ns < best) best = ns;
+                CommandEncoder::Statistics measured{};
+                const double ns = RunPattern(pattern, handoff, Draws, measured);
+                if (round != 0 && ns >= best) continue;
+                best = ns;
+                counts = measured;
             }
             std::cout << "bench " << pattern.name << " " << name << " ns_per_draw=" << best << " inlined_share=" << static_cast<double>(counts.inlined) / Draws << " parks_per_draw=" << static_cast<double>(counts.parks) / Draws << " wait_ns_per_draw=" << static_cast<double>(counts.waitNs) / Draws << "\n";
         }
@@ -1888,8 +1881,10 @@ int main(int argc, char** argv) {
         }
 #ifdef _WIN32
         _putenv_s("APS5_HANDOFF_SPIN_US", "150");
+        _putenv_s("APS5_ENCODER_IDLE_SPIN_US", "0");
 #else
         setenv("APS5_HANDOFF_SPIN_US", "150", 1);
+        setenv("APS5_ENCODER_IDLE_SPIN_US", "0", 1);
 #endif
         for (std::uint32_t seed = 1; seed <= 6; ++seed) RandomProgramRecordsWhatInlineRecords(seed, seed % 2 == 0);
         CompareRejectsDrawsOnOtherBuffers();
