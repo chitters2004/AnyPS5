@@ -619,12 +619,17 @@ std::byte* CommandEncoder::reserve(Run run, std::size_t bytes) {
     const auto need = RecordHeader + aligned(bytes);
     if (filling != nullptr && (filling->recording != recording || filling->used + need > filling->bytes.size())) post();
     if (filling == nullptr) {
-        for (;;) {
-            {
-                std::lock_guard lock(queueMutex);
-                if (spare != nullptr) filling = std::exchange(spare, spare->next);
+        const auto takeSpare = [&] {
+            std::lock_guard lock(queueMutex);
+            if (spare != nullptr) filling = std::exchange(spare, spare->next);
+            return filling != nullptr;
+        };
+        while (!takeSpare()) {
+            if (chunkCount < PooledChunks) break;
+            if (executed.load(std::memory_order_acquire) >= posted.load(std::memory_order_acquire)) {
+                static_cast<void>(takeSpare());
+                break;
             }
-            if (filling != nullptr || chunkCount < PooledChunks || executed.load(std::memory_order_acquire) >= posted.load(std::memory_order_acquire)) break;
             awaitSpare();
         }
         if (filling == nullptr) {

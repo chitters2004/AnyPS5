@@ -1173,6 +1173,27 @@ void PostingNeverAllocates() {
     Require(Recorded(commands) == 13, "the encoder recorded " + std::to_string(Recorded(commands)) + " of 13 commands posted without allocating");
 }
 
+void ProducerReusesTheChunkTheEncoderJustReturned() {
+    Reset();
+    auto table = FakeTable();
+    const auto device = Handle<VkDevice>(0x53);
+    const auto commands = Handle<VkCommandBuffer>(0x1540);
+    constexpr std::uint32_t Windows = 20000;
+    const auto before = CommandEncoder::LiveChunks();
+    const auto attached = Attached(device, table);
+    auto& encoder = *attached;
+    const auto pooled = CommandEncoder::LiveChunks() - before;
+    for (std::uint32_t index = 0; index < Windows; ++index) {
+        encoder.Open(commands, RecordingOf(commands));
+        table.cmdDraw(commands, index, 1, 0, 0);
+        encoder.Close();
+    }
+    encoder.Quiesce();
+    const auto live = CommandEncoder::LiveChunks() - before;
+    Require(live == pooled, "a producer racing the encoder grew the chunk pool from " + std::to_string(pooled) + " to " + std::to_string(live) + " chunks");
+    Require(Recorded(commands) == Windows, "the encoder recorded " + std::to_string(Recorded(commands)) + " of " + std::to_string(Windows) + " windows posted past its chunk pool");
+}
+
 void PostOne(CommandEncoder& encoder, DeviceFunctions& table, VkCommandBuffer commands, std::uint32_t index) {
     encoder.Open(commands, RecordingOf(commands));
     table.cmdDraw(commands, index, 1, 0, 0);
@@ -1862,6 +1883,7 @@ int main(int argc, char** argv) {
         FailedWorkerStartFreesItsPoolAndSlot();
         PostingNeverAllocates();
         ProducerAheadOfTheChunkPoolWaits();
+        ProducerReusesTheChunkTheEncoderJustReturned();
         EncoderParksBetweenSpacedPosts();
         ReplayFailureNeedsNoAllocation();
         WaitsAreAttributedToTheirCallSites();
