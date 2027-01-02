@@ -94,8 +94,22 @@ int main() {
         Require(context.functions != nullptr && context.functions->cmdPipelineBarrier != nullptr, "the encoded device table is unavailable");
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         constexpr auto usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        Buffer record(context, 4096, usage);
-        Buffer arguments(context, 4096, usage);
+        struct AlwaysEncode {
+            bool record = RuntimeSwitches::Set(RuntimeSwitch::NoRecordEncoder);
+            bool adaptive = RuntimeSwitches::Set(RuntimeSwitch::NoAdaptiveEncoder);
+            AlwaysEncode() {
+                RuntimeSwitches::Assign(RuntimeSwitch::NoRecordEncoder, false);
+                RuntimeSwitches::Assign(RuntimeSwitch::NoAdaptiveEncoder, true);
+            }
+            ~AlwaysEncode() {
+                RuntimeSwitches::Assign(RuntimeSwitch::NoRecordEncoder, record);
+                RuntimeSwitches::Assign(RuntimeSwitch::NoAdaptiveEncoder, adaptive);
+            }
+        } always;
+        const auto record = std::make_shared<Buffer>(context, 4096, usage);
+        const auto arguments = std::make_shared<Buffer>(context, 4096, usage);
+        recorder->Keep(record);
+        recorder->Keep(arguments);
         const auto commands = recorder->Commands();
         const auto before = recorder->EncoderCounts();
         const std::array<std::uint32_t, 10> rules{};
@@ -104,7 +118,7 @@ int main() {
             Recorder::EncodingWindow window(*recorder);
             const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
             context.functions->cmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
-            recorded = recorder->RecordMeshArguments(commands, record.DeviceAddress(), arguments.DeviceAddress(), rules);
+            recorded = recorder->RecordMeshArguments(commands, record->DeviceAddress(), arguments->DeviceAddress(), rules);
         }
         const auto after = recorder->EncoderCounts();
         if (!recorded) {
@@ -114,7 +128,7 @@ int main() {
         const auto queued = after.commands - before.commands;
         Require(queued == 6, "the mesh argument kernel bypassed the encoder window: " + std::to_string(queued) + " commands queued, expected the leading barrier plus the kernel's barrier, bind, push constants, dispatch and barrier");
         recorder->Sync();
-        Require(MeshArgumentsOutliveAThrowAfterTheirKernel(context, *recorder, record), "the mesh argument kernel was not queued on the GPU indirect path");
+        Require(MeshArgumentsOutliveAThrowAfterTheirKernel(context, *recorder, *record), "the mesh argument kernel was not queued on the GPU indirect path");
         std::cout << "encoded mesh arguments test passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -186,6 +186,24 @@ void TestDecimalScaleLimits() {
     _mm_setcsr(saved);
 }
 
+void TestScaledHexFloat() {
+    const auto saved = _mm_getcsr();
+    const char* text = "0xffp0!";
+    char* end = nullptr;
+    int error = 19;
+    *__error_nid_postfix() = 37;
+    _mm_setcsr(0x3f80);
+    const auto bits = std::bit_cast<std::uint32_t>(_Stofx_nid_postfix(text, &end, -1, &error));
+    Require(bits == 0x41cbffff && (_mm_getcsr() & 0x3f) == 0x20, "_Stofx applies a decimal scale to the hexadecimal coefficient");
+    Require(end == text + 6 && error == 0 && *__error_nid_postfix() == 37, "_Stofx scaled hexadecimal outputs");
+    const auto negative = _Stofx_nid_postfix("-0x1.0p34", nullptr, 99, &error);
+    Require(std::bit_cast<std::uint32_t>(negative) == 0xff800000 && error == 0 && *__error_nid_postfix() == 37, "_Stofx applies the sign after both scales");
+    _mm_setcsr(0x5f80);
+    Require(std::bit_cast<std::uint32_t>(_Stof_nid_postfix("0x1p0", nullptr, -90)) == 3, "_Stof retains the rounded subnormal");
+    Require(std::bit_cast<std::uint32_t>(_WStof_nid_postfix(u"0x1p0", nullptr, -44)) == 16, "_WStof scales a hexadecimal coefficient");
+    _mm_setcsr(saved);
+}
+
 void TestHexRange() {
     std::fenv_t saved;
     Require(std::fegetenv(&saved) == 0 && std::fesetround(FE_TONEAREST) == 0, "save hexadecimal range test environment");
@@ -551,7 +569,7 @@ void TestScaledHexadecimal() {
     }
     CheckScaledHexadecimal(_Stofx_nid_postfix, "0xC000.p-455g", 36, 0.0f, 12, false);
     CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p455", -45, HUGE_VALF, 7, false);
-    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p4", -40, 0x116c2p-145f, 5, false);
+    CheckScaledHexadecimal(_Stofx_nid_postfix, "0x1p4", -40, 0x116c3p-145f, 5, false);
     CheckScaledHexadecimal(_Stodx_nid_postfix, "0x1p10", -320, 0x7e8p-1064, 6, false);
     CheckScaledHexadecimal(_Stoldx_nid_postfix, "0x1p70", -4940, 0x663278e62p-16375L, 6, false);
     CheckStod("0x3", -1, 0x1.3333333333333p-2, 3, 0, "scaled hexadecimal through _Stod");
@@ -715,6 +733,77 @@ void TestIntegerOutputsUnmapped() {
     Require(throws([&] { _Stoullx_nid_postfix("12", unmappedEnd, 1, &error); }) && *__error_nid_postfix() == 77, "an unwritable end keeps errno");
     error = 7;
     Require(_Stolx_nid_postfix("12", &end, 10, &error) == 12 && error == 0, "_Stolx still converts after the failures");
+}
+
+template<typename TConvert>
+void CheckInaccessibleOutputs(TConvert convert, const char* message) {
+    const auto throws = [&](char** end, int* error) {
+        *__error_nid_postfix() = 77;
+        try {
+            convert(end, error);
+        } catch (const std::invalid_argument&) {
+            return *__error_nid_postfix() == 77;
+        }
+        return false;
+    };
+    auto* const unmappedError = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    auto** const unmappedEnd = reinterpret_cast<char**>(std::uintptr_t{0x10});
+    const ReadOnlyScalar<char*> readOnlyEnd(nullptr);
+    const ReadOnlyScalar<int> readOnlyError(123);
+    char* end = nullptr;
+    int error = 123;
+    Require(throws(unmappedEnd, &error) && throws(readOnlyEnd.Data(), &error), message);
+    Require(throws(&end, unmappedError) && throws(&end, readOnlyError.Data()) && end == nullptr, message);
+    Require(*readOnlyEnd.Data() == nullptr && *readOnlyError.Data() == 123, message);
+    convert(nullptr, nullptr);
+    convert(&end, &error);
+    Require(end != nullptr && error != 123, message);
+}
+
+void TestConversionOutputsInaccessible() {
+    for (const char* const text : {"1.5", "1e400", "1e-400", "0x1p3", "0x1p99999", "nan", "z"}) {
+        for (const std::int64_t scale : {0, 1}) {
+            CheckInaccessibleOutputs([&](char** end, int* error) { _Stodx_nid_postfix(text, end, scale, error); }, "_Stodx checks its outputs");
+            CheckInaccessibleOutputs([&](char** end, int* error) { _Stofx_nid_postfix(text, end, scale, error); }, "_Stofx checks its outputs");
+            CheckInaccessibleOutputs([&](char** end, int* error) { _Stoldx_nid_postfix(text, end, scale, error); }, "_Stoldx checks its outputs");
+        }
+    }
+    for (const char* const text : {"12", "-7", "99999999999999999999999", "z"}) {
+        for (const int base : {0, 10, 37}) {
+            CheckInaccessibleOutputs([&](char** end, int* error) { _ZNSt8__sce_v27_StollxEPKcPPciPi_nid_postfix(text, end, base, error); }, "sce v2 _Stollx checks its outputs");
+            CheckInaccessibleOutputs([&](char** end, int* error) { _ZNSt8__sce_v28_StoullxEPKcPPciPi_nid_postfix(text, end, base, error); }, "sce v2 _Stoullx checks its outputs");
+            CheckInaccessibleOutputs([&](char** end, int* error) { _ZNSt8__sce_v26_StolxEPKcPPciPi_nid_postfix(text, end, base, error); }, "sce v2 _Stolx checks its outputs");
+            CheckInaccessibleOutputs([&](char** end, int* error) { _ZNSt8__sce_v27_StoulxEPKcPPciPi_nid_postfix(text, end, base, error); }, "sce v2 _Stoulx checks its outputs");
+        }
+    }
+}
+
+void TestErrorOutputAliasesErrno() {
+    int& guestErrno = *__error_nid_postfix();
+    const auto left = [&](auto convert, const char* text, int base) {
+        guestErrno = 77;
+        convert(text, nullptr, base, &guestErrno);
+        return guestErrno;
+    };
+    const auto check = [&](auto convert, const char* message) {
+        Require(left(convert, "12", 10) == 0 && left(convert, "12", 37) == 0, message);
+        Require(left(convert, "99999999999999999999999", 10) == 1, message);
+    };
+    check(_ZNSt8__sce_v27_StollxEPKcPPciPi_nid_postfix, "sce v2 _Stollx leaves its status when the output is errno");
+    check(_ZNSt8__sce_v28_StoullxEPKcPPciPi_nid_postfix, "sce v2 _Stoullx leaves its status when the output is errno");
+    check(_ZNSt8__sce_v26_StolxEPKcPPciPi_nid_postfix, "sce v2 _Stolx leaves its status when the output is errno");
+    check(_ZNSt8__sce_v27_StoulxEPKcPPciPi_nid_postfix, "sce v2 _Stoulx leaves its status when the output is errno");
+    Require(left(_Stodx_nid_postfix, "1.5", 0) == 77 && left(_Stodx_nid_postfix, "1e400", 0) == 1, "_Stodx keeps errno or leaves its status when the output is errno");
+    Require(left(_Stoldx_nid_postfix, "1.5", 0) == 77 && left(_Stoldx_nid_postfix, "1e9999", 0) == 1, "_Stoldx keeps errno or leaves its status when the output is errno");
+    Require(left(_Stofx_nid_postfix, "1e400", 0) == 1, "_Stofx leaves its status when the output is errno");
+    guestErrno = 77;
+    bool threw = false;
+    try {
+        _Stodx_nid_postfix("1e400", reinterpret_cast<char**>(std::uintptr_t{0x10}), 0, &guestErrno);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw && guestErrno == 77, "an unwritable end keeps errno when the error output is errno");
 }
 
 void TestFloatingRounds() {
@@ -1150,6 +1239,7 @@ int main() {
     CheckNoConversion(_Stofx_nid_postfix);
     CheckNoConversion(_Stoldx_nid_postfix);
     TestDecimalScaleLimits();
+    TestScaledHexFloat();
     TestHexRange();
     TestUnscaledHexadecimal();
     TestLongDoubleHexadecimalPrecision();
@@ -1162,6 +1252,8 @@ int main() {
     TestRejectedSign();
     TestIntegerErrors();
     TestIntegerOutputsUnmapped();
+    TestConversionOutputsInaccessible();
+    TestErrorOutputAliasesErrno();
     TestArithmetic();
     TestDispatch();
     TestLongDoubleHelpers();

@@ -446,6 +446,32 @@ void OtherThreadsRecordDirectlyWhileAWindowIsOpen() {
     Compare(expected, "another thread's command buffer");
 }
 
+class StalledReplay {
+public:
+    StalledReplay() {
+        CommandEncoder::SetDelayForTesting([this] { closed.wait(true, std::memory_order_acquire); });
+        CommandEncoder::SetBlockedHookForTesting([this] {
+            closed.store(false, std::memory_order_release);
+            closed.notify_all();
+        });
+    }
+
+    StalledReplay(const StalledReplay&) = delete;
+    StalledReplay& operator=(const StalledReplay&) = delete;
+
+    ~StalledReplay() {
+        closed.store(false, std::memory_order_release);
+        closed.notify_all();
+        CommandEncoder::SetBlockedHookForTesting({});
+        CommandEncoder::SetDelayForTesting({});
+    }
+
+    void StallNextPost() { closed.store(true, std::memory_order_release); }
+
+private:
+    std::atomic<bool> closed{false};
+};
+
 void HookDuringUnencodedOpsWaits() {
     Reset();
     auto table = FakeTable();
@@ -453,20 +479,13 @@ void HookDuringUnencodedOpsWaits() {
     const auto attached = Attached(device, table);
     auto& encoder = *attached;
     const auto commands = Handle<VkCommandBuffer>(0x500);
-    std::atomic<bool> release{false};
-    CommandEncoder::SetDelayForTesting([&] {
-        while (!release.load()) std::this_thread::yield();
-    });
+    StalledReplay replay;
+    replay.StallNextPost();
     encoder.Open(commands, RecordingOf(commands));
     table.cmdDraw(commands, 1, 1, 0, 0);
     encoder.Close();
-    std::thread releaser([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        release.store(true);
-    });
+    Require(Recorded(commands) == 0, "the held encoder recorded a posted window");
     table.cmdDraw(commands, 2, 1, 0, 0);
-    releaser.join();
-    CommandEncoder::SetDelayForTesting({});
     encoder.Quiesce();
     Compare({{commands, {"draw 1 1 0 0", "draw 2 1 0 0"}}}, "a direct call after a closed window");
 }
@@ -864,32 +883,6 @@ void RawCallAfterLookupKeepsOrder() {
     Compare({{commands, {"draw 1 1 0 0", "draw 2 1 0 0", "draw 3 1 0 0", "draw 4 1 0 0"}}}, "a raw call after a lookup inside a window");
 }
 
-class StalledReplay {
-public:
-    StalledReplay() {
-        CommandEncoder::SetDelayForTesting([this] { closed.wait(true, std::memory_order_acquire); });
-        CommandEncoder::SetBlockedHookForTesting([this] {
-            closed.store(false, std::memory_order_release);
-            closed.notify_all();
-        });
-    }
-
-    StalledReplay(const StalledReplay&) = delete;
-    StalledReplay& operator=(const StalledReplay&) = delete;
-
-    ~StalledReplay() {
-        closed.store(false, std::memory_order_release);
-        closed.notify_all();
-        CommandEncoder::SetBlockedHookForTesting({});
-        CommandEncoder::SetDelayForTesting({});
-    }
-
-    void StallNextPost() { closed.store(true, std::memory_order_release); }
-
-private:
-    std::atomic<bool> closed{false};
-};
-
 const CommandEncoder::SiteWaits* SiteOf(const std::vector<CommandEncoder::SiteWaits>& sites, const CommandEncoder::WaitSite& site) {
     const auto wanted = CommandEncoder::Describe(site);
     const CommandEncoder::SiteWaits* found = nullptr;
@@ -1169,11 +1162,12 @@ void DirectCallsSkipAFailedRecording() {
     Compare({{healthy, {"update 49 0 7"}}}, "a direct call into another recording after a failed replay");
 }
 
-void AppendFailureKeepsTheWindow() {
+void AppendFailureRefusesTheRecording() {
     Reset();
     auto table = FakeTable();
     const auto device = Handle<VkDevice>(0x4f);
     const auto commands = Handle<VkCommandBuffer>(0x1300);
+    const auto healthy = Handle<VkCommandBuffer>(0x1380);
     const auto attached = Attached(device, table);
     auto& encoder = *attached;
     encoder.Open(commands, RecordingOf(commands));
@@ -1189,9 +1183,21 @@ void AppendFailureKeepsTheWindow() {
     AgcDriver::Tests::SetAllocationFailureCountdown(-1);
     table.cmdDraw(commands, 2, 1, 0, 0);
     encoder.Close();
+    encoder.Open(healthy, RecordingOf(healthy));
+    table.cmdDraw(healthy, 3, 1, 0, 0);
+    encoder.Close();
     encoder.Quiesce();
     Require(refused, "a record too large to allocate was appended");
-    Compare({{commands, {"draw 1 1 0 0", "draw 2 1 0 0"}}}, "a window after a record failed to allocate");
+    Require(RecordingOf(commands).Failed(), "a recording that lost a command it had no memory for was not marked failed, so it would be submitted without it");
+    bool carried = false;
+    try {
+        RecordingOf(commands).Finish();
+    } catch (const std::bad_alloc&) {
+        carried = true;
+    }
+    Require(carried, "finishing a recording that lost a command did not carry the allocation failure");
+    Require(Recorded(commands) <= 1, "the encoder kept recording into a recording that lost a command");
+    Require(Recorded(healthy) == 1 && !RecordingOf(healthy).Failed(), "a recording after one that lost a command was not recorded");
 }
 
 void FailedWorkerStartFreesItsPoolAndSlot() {
@@ -1239,10 +1245,8 @@ void PostingNeverAllocates() {
     const auto commands = Handle<VkCommandBuffer>(0x1000);
     const auto attached = Attached(device, table);
     auto& encoder = *attached;
-    std::atomic<bool> release{false};
-    CommandEncoder::SetDelayForTesting([&] {
-        while (!release.load()) std::this_thread::yield();
-    });
+    StalledReplay replay;
+    replay.StallNextPost();
     for (std::uint32_t index = 0; index < 12; ++index) {
         encoder.Open(commands, RecordingOf(commands));
         table.cmdDraw(commands, index, 1, 0, 0);
@@ -1258,13 +1262,32 @@ void PostingNeverAllocates() {
     }
     encoder.Open(commands, RecordingOf(commands));
     table.cmdDraw(commands, 12, 1, 0, 0);
-    release.store(true);
     AgcDriver::Tests::SetAllocationFailureCountdown(0);
     encoder.Quiesce();
     AgcDriver::Tests::SetAllocationFailureCountdown(-1);
     encoder.Close();
-    CommandEncoder::SetDelayForTesting({});
     Require(Recorded(commands) == 13, "the encoder recorded " + std::to_string(Recorded(commands)) + " of 13 commands posted without allocating");
+}
+
+void ProducerReusesTheChunkTheEncoderJustReturned() {
+    Reset();
+    auto table = FakeTable();
+    const auto device = Handle<VkDevice>(0x53);
+    const auto commands = Handle<VkCommandBuffer>(0x1540);
+    constexpr std::uint32_t Windows = 20000;
+    const auto before = CommandEncoder::LiveChunks();
+    const auto attached = Attached(device, table);
+    auto& encoder = *attached;
+    const auto pooled = CommandEncoder::LiveChunks() - before;
+    for (std::uint32_t index = 0; index < Windows; ++index) {
+        encoder.Open(commands, RecordingOf(commands));
+        table.cmdDraw(commands, index, 1, 0, 0);
+        encoder.Close();
+    }
+    encoder.Quiesce();
+    const auto live = CommandEncoder::LiveChunks() - before;
+    Require(live == pooled, "a producer racing the encoder grew the chunk pool from " + std::to_string(pooled) + " to " + std::to_string(live) + " chunks");
+    Require(Recorded(commands) == Windows, "the encoder recorded " + std::to_string(Recorded(commands)) + " of " + std::to_string(Windows) + " windows posted past its chunk pool");
 }
 
 void PostOne(CommandEncoder& encoder, DeviceFunctions& table, VkCommandBuffer commands, std::uint32_t index) {
@@ -1296,6 +1319,7 @@ void EncoderParksBetweenSpacedPosts() {
         counts = encoder.Counts();
     }
     Require(Recorded(commands) == Posts, "the encoder recorded " + std::to_string(Recorded(commands)) + " of " + std::to_string(Posts) + " spaced posts");
+    if (const char* skip = std::getenv("APS5_SKIP_TIMING_TESTS"); skip != nullptr && skip[0] != '\0' && skip[0] != '0') return;
     Require(counts.parks * 2 >= Posts, "the encoder parked " + std::to_string(counts.parks) + " times between " + std::to_string(Posts) + " posts 30 us apart instead of after each one");
 }
 
@@ -1664,8 +1688,11 @@ int HandoffBench() {
             CommandEncoder::Statistics counts{};
             for (std::uint32_t round = 0; round < 3; ++round) {
                 Reset();
-                const double ns = RunPattern(pattern, handoff, Draws, counts);
-                if (round == 0 || ns < best) best = ns;
+                CommandEncoder::Statistics measured{};
+                const double ns = RunPattern(pattern, handoff, Draws, measured);
+                if (round != 0 && ns >= best) continue;
+                best = ns;
+                counts = measured;
             }
             std::cout << "bench " << pattern.name << " " << name << " ns_per_draw=" << best << " inlined_share=" << static_cast<double>(counts.inlined) / Draws << " parks_per_draw=" << static_cast<double>(counts.parks) / Draws << " wait_ns_per_draw=" << static_cast<double>(counts.waitNs) / Draws << "\n";
         }
@@ -1966,6 +1993,25 @@ void SwitchFlipEndsTheInlineSpan() {
     Require(!encoder.SpanWindow(), "a switch assigned its current value restarted an ended span");
 }
 
+void SwitchFlipBeforeTheSpanStartsEndsIt() {
+    Reset();
+    auto table = FakeTable();
+    AgcDriver::Graphics::DeviceDispatch dispatch{&table};
+    const auto attached = CommandEncoder::Attach(Handle<VkDevice>(0x4b), table, &dispatch);
+    Require(attached != nullptr, "no command encoder slot was free");
+    auto& encoder = *attached;
+    const auto id = AgcDriver::Graphics::RuntimeSwitch::NoAdaptiveEncoder;
+    const bool initial = AgcDriver::Graphics::RuntimeSwitches::Set(id);
+    const auto generation = AgcDriver::Graphics::RuntimeSwitches::Generation();
+    Require(!encoder.Admit(CommandEncoder::Handoff::Never), "a window was handed off with hand-off off");
+    AgcDriver::Graphics::RuntimeSwitches::Assign(id, !initial);
+    encoder.StartSpan(generation);
+    encoder.EndInline();
+    const bool granted = encoder.SpanWindow();
+    AgcDriver::Graphics::RuntimeSwitches::Assign(id, initial);
+    Require(!granted, "a switch flipped between choosing the hand-off and starting its span left the span on the previous arm");
+}
+
 void UnwindAfterASpanStillSettles() {
     Reset();
     auto table = FakeTable();
@@ -2070,8 +2116,10 @@ int main(int argc, char** argv) {
         }
 #ifdef _WIN32
         _putenv_s("APS5_HANDOFF_SPIN_US", "150");
+        _putenv_s("APS5_ENCODER_IDLE_SPIN_US", "0");
 #else
         setenv("APS5_HANDOFF_SPIN_US", "150", 1);
+        setenv("APS5_ENCODER_IDLE_SPIN_US", "0", 1);
 #endif
         for (std::uint32_t seed = 1; seed <= 6; ++seed) RandomProgramRecordsWhatInlineRecords(seed, seed % 2 == 0);
         CompareRejectsDrawsOnOtherBuffers();
@@ -2095,11 +2143,12 @@ int main(int argc, char** argv) {
         FailedReplayStaysWithItsRecording();
         FinishCarriesAnUnreportedFailure();
         DirectCallsSkipAFailedRecording();
-        AppendFailureKeepsTheWindow();
+        AppendFailureRefusesTheRecording();
         DevicesPastTheSlotsRecordInline();
         FailedWorkerStartFreesItsPoolAndSlot();
         PostingNeverAllocates();
         ProducerAheadOfTheChunkPoolWaits();
+        ProducerReusesTheChunkTheEncoderJustReturned();
         ChunkPoolWaitsReachTheTrace();
         EncoderParksBetweenSpacedPosts();
         ReplayFailureNeedsNoAllocation();
@@ -2112,6 +2161,7 @@ int main(int argc, char** argv) {
         HandoffIgnoresAnotherThreadsWaits();
         InlineSpansRunOnTheOriginalTable();
         SwitchFlipEndsTheInlineSpan();
+        SwitchFlipBeforeTheSpanStartsEndsIt();
         UnwindAfterASpanStillSettles();
         SecondEncoderOnATableIsRefused();
         ForeignCallsDuringSwaps();

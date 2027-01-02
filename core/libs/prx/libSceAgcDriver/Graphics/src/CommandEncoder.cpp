@@ -704,24 +704,31 @@ std::byte* CommandEncoder::reserve(Run run, std::size_t bytes) {
     const auto need = RecordHeader + aligned(bytes);
     if (filling != nullptr && (filling->recording != recording || filling->used + need > filling->bytes.size())) post();
     if (filling == nullptr) {
-        for (;;) {
-            {
-                std::lock_guard lock(queueMutex);
-                if (spare != nullptr) filling = std::exchange(spare, spare->next);
+        const auto takeSpare = [&] {
+            std::lock_guard lock(queueMutex);
+            if (spare != nullptr) filling = std::exchange(spare, spare->next);
+            return filling != nullptr;
+        };
+        while (!takeSpare()) {
+            if (chunkCount < PooledChunks) break;
+            if (executed.load(std::memory_order_acquire) >= posted.load(std::memory_order_acquire)) {
+                static_cast<void>(takeSpare());
+                break;
             }
-            if (filling != nullptr || chunkCount < PooledChunks || executed.load(std::memory_order_acquire) >= posted.load(std::memory_order_acquire)) break;
             awaitSpare();
         }
-        if (filling == nullptr) {
-            filling = new Chunk;
-            ++chunkCount;
-        }
         try {
+            if (filling == nullptr) {
+                filling = new Chunk;
+                ++chunkCount;
+            }
             if (filling->bytes.size() < std::max(ChunkBytes, need)) filling->bytes.resize(std::max(ChunkBytes, need));
         } catch (...) {
-            auto* chunk = std::exchange(filling, nullptr);
-            std::lock_guard lock(queueMutex);
-            chunk->next = std::exchange(spare, chunk);
+            recording->fail(std::current_exception());
+            if (auto* chunk = std::exchange(filling, nullptr); chunk != nullptr) {
+                std::lock_guard lock(queueMutex);
+                chunk->next = std::exchange(spare, chunk);
+            }
             throw;
         }
         filling->used = 0;
@@ -807,11 +814,11 @@ bool CommandEncoder::Admit(Handoff handoff, std::source_location where) {
     return false;
 }
 
-void CommandEncoder::StartSpan() noexcept {
+void CommandEncoder::StartSpan(std::uint64_t generation) noexcept {
     const auto pending = std::exchange(pendingSpan, PendingSpan::None);
     spanRemaining = pending == PendingSpan::Forced ? SettledSpanMax : pending == PendingSpan::Settled ? policy.TakeSettled() : 0;
     if (spanRemaining == 0) return;
-    spanGeneration = RuntimeSwitches::Generation();
+    spanGeneration = generation;
     quiet = true;
     spanCount.store(spanCount.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
@@ -993,8 +1000,7 @@ void CommandEncoder::run() {
             try {
                 execute(*chunk);
             } catch (...) {
-                recording.error = std::current_exception();
-                recording.failed.store(true, std::memory_order_release);
+                recording.fail(std::current_exception());
             }
         }
         {

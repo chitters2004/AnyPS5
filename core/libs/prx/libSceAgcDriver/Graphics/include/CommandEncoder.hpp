@@ -66,7 +66,13 @@ public:
         friend class CommandEncoder;
         [[noreturn]] void deliver();
         [[noreturn]] void refuse();
+        void fail(std::exception_ptr failure) noexcept {
+            if (failing.exchange(true, std::memory_order_relaxed)) return;
+            error = std::move(failure);
+            failed.store(true, std::memory_order_release);
+        }
         std::exception_ptr error;
+        std::atomic<bool> failing{false};
         std::atomic<bool> failed{false};
         bool reported = false;
     };
@@ -162,7 +168,7 @@ public:
         inlinedCount.store(inlinedCount.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         return true;
     }
-    void StartSpan() noexcept;
+    void StartSpan(std::uint64_t generation = RuntimeSwitches::Generation()) noexcept;
     bool Quiet() const { return quiet; }
     void Quiesce(std::source_location where = std::source_location::current()) noexcept { Quiesce(WaitSite::At(Wait::Quiesce, where)); }
     void Quiesce(WaitSite site) noexcept;
@@ -188,6 +194,7 @@ public:
         static_assert((std::is_trivially_copyable_v<T> && ...), "AGC graphics: an encoded command's arrays are copied as bytes, so their elements must be trivially copyable; keep owners in batch storage");
         static_assert(std::is_trivially_destructible_v<Payload>, "AGC graphics: an encoded command's payload is never destroyed, so it must be trivially destructible; keep owners in batch storage");
         static_assert(std::is_nothrow_copy_constructible_v<Payload>, "AGC graphics: an encoded command's payload must be built without throwing");
+        static_assert(alignof(Payload) <= RecordAlign && ((alignof(T) <= RecordAlign) && ...), "AGC graphics: an encoded command's payload and arrays are placed at RecordAlign, so none may need a larger alignment");
         const std::size_t bytes = Aligned(sizeof(Payload)) + (Aligned(sizeof(T) * arrays.size()) + ... + 0);
         auto* at = reserve(run, bytes);
         new (at) Payload(payload);
