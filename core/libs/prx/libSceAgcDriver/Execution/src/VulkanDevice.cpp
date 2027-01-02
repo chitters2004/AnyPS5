@@ -8275,6 +8275,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
             if (AgcDriver::FaultTokenRing::Instance().Publish(faultToken, entry)) recorder.NoteFaultToken(faultToken);
         }
     }
+    if (state->checkpointMarker != nullptr || (faultToken != 0 && state->bufferMarker != nullptr)) Graphics::BeforeCommandLookup(state->device);
     if (state->checkpointMarker != nullptr) {
         state->checkpointMarker(commands, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(faultToken)));
         if (faultToken != 0) Graphics::NoteRecordedCheckpoint(commands, faultToken);
