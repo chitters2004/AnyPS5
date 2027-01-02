@@ -194,6 +194,7 @@ public:
         static_assert((std::is_trivially_copyable_v<T> && ...), "AGC graphics: an encoded command's arrays are copied as bytes, so their elements must be trivially copyable; keep owners in batch storage");
         static_assert(std::is_trivially_destructible_v<Payload>, "AGC graphics: an encoded command's payload is never destroyed, so it must be trivially destructible; keep owners in batch storage");
         static_assert(std::is_nothrow_copy_constructible_v<Payload>, "AGC graphics: an encoded command's payload must be built without throwing");
+        static_assert(alignof(Payload) <= RecordAlign && ((alignof(T) <= RecordAlign) && ...), "AGC graphics: an encoded command's payload and arrays are placed at RecordAlign, so none may need a larger alignment");
         const std::size_t bytes = Aligned(sizeof(Payload)) + (Aligned(sizeof(T) * arrays.size()) + ... + 0);
         auto* at = reserve(run, bytes);
         new (at) Payload(payload);
