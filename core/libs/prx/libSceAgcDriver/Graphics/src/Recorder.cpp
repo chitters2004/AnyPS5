@@ -3067,14 +3067,14 @@ void Recorder::ensureOpen() {
             if (!fenceless) batch->fence = takeFence();
             static const bool suppress = std::getenv("APS5_NO_STATE_SUPPRESSION") == nullptr;
             batch->graphicsState.Begin(batch->commands, suppress, batch->functions);
+            if (countingSamples && !segmentMode()) beginSamples(*batch);
+            dropStaleHoldKept();
+            batch->kept.insert(batch->kept.end(), holdKept.begin(), holdKept.end());
         } catch (...) {
             release(*batch);
             throw;
         }
         batch->queue = GuestMemory::GpuLockThreadTag();
-        if (countingSamples && !segmentMode()) beginSamples(*batch);
-        dropStaleHoldKept();
-        batch->kept.insert(batch->kept.end(), holdKept.begin(), holdKept.end());
         open = std::move(batch);
         retentionCount = 0;
         if (++retentionEpoch == 0) {
