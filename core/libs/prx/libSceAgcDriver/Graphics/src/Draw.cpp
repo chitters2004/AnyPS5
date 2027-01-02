@@ -4389,9 +4389,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
             rewritten = recordIndirectArguments(context, cb, recorder, true, *record.indirect, scratch, argumentSnapshot, argumentBuffer, argumentOffset, countBarrier, &indirectArguments);
         }
         if (record.anchor != nullptr) {
-            std::vector<std::shared_ptr<void>> kept;
-            RecordDepthAnchorExpand(context, rec, *record.anchor, kept);
-            for (auto& object : kept) recorder->Keep(std::move(object));
+            RecordDepthAnchorExpand(context, rec, *record.anchor, reorderKept);
+            KeepSampleOrderOwners(*recorder, reorderKept);
         }
         // Earlier recorded work (dispatches, the previous draw) wrote the images in the general
         // layout, which a lean draw renders in: no transitions.
