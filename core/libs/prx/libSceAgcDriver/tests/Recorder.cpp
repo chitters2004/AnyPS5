@@ -2845,7 +2845,19 @@ std::future<bool> failedSerialWait(Recorder& recorder, std::uint64_t serial) {
     return waited;
 }
 
+class ScopedDirectBatches {
+public:
+    explicit ScopedDirectBatches(bool direct) { RuntimeSwitches::Assign(RuntimeSwitch::DirectBatches, direct); }
+    ~ScopedDirectBatches() { RuntimeSwitches::Assign(RuntimeSwitch::DirectBatches, previous); }
+    ScopedDirectBatches(const ScopedDirectBatches&) = delete;
+    ScopedDirectBatches& operator=(const ScopedDirectBatches&) = delete;
+
+private:
+    bool previous = RuntimeSwitches::Set(RuntimeSwitch::DirectBatches);
+};
+
 void finishAfterDeviceLossTests(const Device& device) {
+    const ScopedDirectBatches deferredBatches(false);
     if (!device.TimelineSemaphores()) {
         std::cout << "skipped, no timeline semaphores: finishing a batch in flight after device loss not tested\n";
         return;
@@ -3156,17 +3168,6 @@ void sealedBatchTests(const Device& device) {
         Require(counts.deferred == 1 && counts.direct == 0 && counts.refused == 0, "a recorder allowed one encoding batch did not defer its batch: " + recorder.StreamReport());
     }
 }
-
-class ScopedDirectBatches {
-public:
-    explicit ScopedDirectBatches(bool direct) { RuntimeSwitches::Assign(RuntimeSwitch::DirectBatches, direct); }
-    ~ScopedDirectBatches() { RuntimeSwitches::Assign(RuntimeSwitch::DirectBatches, previous); }
-    ScopedDirectBatches(const ScopedDirectBatches&) = delete;
-    ScopedDirectBatches& operator=(const ScopedDirectBatches&) = delete;
-
-private:
-    bool previous = RuntimeSwitches::Set(RuntimeSwitch::DirectBatches);
-};
 
 void deferredBatchTests(const Device& device) {
     const char* recordInline = std::getenv("APS5_RECORD_INLINE");
