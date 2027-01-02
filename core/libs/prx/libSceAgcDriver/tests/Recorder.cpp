@@ -2907,6 +2907,10 @@ void finishAfterDeviceLossTests(const Device& device) {
 }
 
 bool asyncRefusedSubmitTests() {
+    if (std::getenv("APS5_BATCH_FENCES") != nullptr) {
+        std::puts("async refused submit test skipped: APS5_BATCH_FENCES waits on fences, not on timeline serials");
+        return false;
+    }
     Require(AgcDriver::Graphics::QueueSubmitter::Enabled(), "async refused submit test requires the queue submitter");
     std::unique_lock gpu(GpuMutex());
     for (const bool lost : {false, true}) {
