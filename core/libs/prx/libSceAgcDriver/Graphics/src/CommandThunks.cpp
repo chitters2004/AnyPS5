@@ -122,7 +122,7 @@ VkStructureType chained(const T* values, std::uint32_t count) {
 }
 
 template<typename... A>
-inline constexpr bool PlainArguments = ((!std::is_pointer_v<A> || !std::is_const_v<std::remove_pointer_t<A>>) && ...);
+inline constexpr bool PlainArguments = CommandStream::PlainArguments<A...>;
 
 template<CommandId Id, typename... A>
 void runPlain(const std::byte* payload, VkCommandBuffer target, const CommandFunctions& functions) {

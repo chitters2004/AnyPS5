@@ -63,8 +63,11 @@ public:
     static CommandStream& From(VkCommandBuffer commands) noexcept { return *reinterpret_cast<CommandStream*>(reinterpret_cast<std::uintptr_t>(commands) & ~HandleTag); }
 
     template<typename... A>
+    static constexpr bool PlainArguments = ((!std::is_pointer_v<A> || !std::is_const_v<std::remove_pointer_t<A>>) && ...);
+
+    template<typename... A>
     static constexpr void CheckPlain() {
-        static_assert(((!std::is_pointer_v<A> || !std::is_const_v<std::remove_pointer_t<A>>) && ...), "AGC graphics: a streamed command copies its arguments by value, so a pointer-to-const argument would be read after the caller's storage is gone; stream it with its pointed-to data");
+        static_assert(PlainArguments<A...>, "AGC graphics: a streamed command copies its arguments by value, so a pointer-to-const argument would be read after the caller's storage is gone; stream it with its pointed-to data");
     }
 
     template<typename Payload, typename... T>
