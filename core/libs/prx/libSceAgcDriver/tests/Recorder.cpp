@@ -68,6 +68,7 @@
 #include "BdaAbi.hpp"
 #include "ShaderCacheSourceVersion.hpp"
 #include "WatchedBlock.hpp"
+#include "execution/EncoderReplayGate.hpp"
 #include "ShaderDiskCache.hpp"
 #include <SDL_loadso.h>
 #ifdef __APPLE__
@@ -19903,10 +19904,11 @@ void encoderPassEndSiteTests(const Device& device) {
     context.functions = &table;
     CoverPass cover(context);
     cover.Draw(recorder);
-    CommandEncoder::SetDelayForTesting([] { std::this_thread::sleep_for(std::chrono::milliseconds(20)); });
-    cover.DrawEncoded(recorder, context);
-    endPassWaitsNameTheirCaller(recorder);
-    CommandEncoder::SetDelayForTesting({});
+    {
+        const EncoderReplayGate gate([] {});
+        cover.DrawEncoded(recorder, context);
+        endPassWaitsNameTheirCaller(recorder);
+    }
     recorder.Submit();
     recorder.Sync();
     const auto sites = recorder.EncoderWaitsBySite();
