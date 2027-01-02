@@ -403,11 +403,23 @@ void DemotionReplaysThePrefixInOrder() {
         const std::vector<std::string> replayed(lines.begin() + 1, lines.end());
         Require(replayed == expected, "seed " + std::to_string(seed) + ": the demoted recording differs from direct recording " + firstDifference(expected, replayed));
         Require(std::string_view(stream.DemotedBy().command) == "vkCmdPipelineBarrier" && stream.DemotedBy().chained == VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, "the demotion was not attributed to the chained barrier");
-        Require(stream.Bytes() == 0 || stream.Materialized() != VK_NULL_HANDLE, "the stream kept records after its demotion");
+        std::size_t kept = 0;
+        stream.ForEach([&](CommandStream::Run, const std::byte*) { ++kept; });
+        Require(kept == 0 && stream.Charged() == 0, "the stream kept " + std::to_string(kept) + " records after its demotion");
+        log.clear();
         Require(Throws<std::logic_error>([&] {
             stream.Seal();
             AgcDriver::Graphics::Replay(stream, target, Real());
         }), "a demoted stream was replayed");
+        Require(Throws<std::logic_error>([&] { AgcDriver::Graphics::StreamedCommands().CmdEndRenderPass(stream.Handle()); }) && log.empty(), "a demoted stream that was sealed still recorded into its command buffer");
+    }
+    {
+        FakeMaterializer materializer(target);
+        CommandStream stream(Real(), nullptr, &materializer);
+        static_cast<void>(stream.Demote("vkCmdEndRenderPass"));
+        stream.Poison(std::make_exception_ptr(std::runtime_error("the recording failed")));
+        log.clear();
+        Require(Throws<std::runtime_error>([&] { AgcDriver::Graphics::StreamedCommands().CmdEndRenderPass(stream.Handle()); }) && log.empty(), "a demoted stream whose recording failed still recorded into its command buffer");
     }
     Require(demotedSeeds >= 10, "only " + std::to_string(demotedSeeds) + " of 40 programs demoted");
 }

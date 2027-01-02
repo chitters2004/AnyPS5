@@ -42,12 +42,27 @@ CommandStream::CommandStream(const CommandFunctions& functions, WorkBudget* budg
 
 CommandStream::~CommandStream() = default;
 
+void CommandStream::requireRecording() const {
+    if (Sealed()) throw std::logic_error("AGC graphics: a command was appended to a sealed stream");
+    if (Poisoned()) std::rethrow_exception(Reason());
+}
+
+VkCommandBuffer CommandStream::RecordingTarget() {
+    if (materialized == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    try {
+        requireRecording();
+    } catch (...) {
+        Poison(std::current_exception());
+        throw;
+    }
+    return materialized;
+}
+
 std::byte* CommandStream::reserve(Run run, std::size_t payloadBytes) {
     if (OnReplayThread()) refuseReplayThreadAppend();
     try {
-        if (Sealed()) throw std::logic_error("AGC graphics: a command was appended to a sealed stream");
+        requireRecording();
         if (materialized != VK_NULL_HANDLE) throw std::logic_error("AGC graphics: a command was appended to a stream after it was demoted to a command buffer");
-        if (Poisoned()) std::rethrow_exception(Reason());
         const std::size_t need = RecordHeader + payloadBytes;
         if (chunks.empty() || chunks.back()->capacity - chunks.back()->used < need) {
             const std::size_t capacity = std::max(ChunkBytes, need);
@@ -97,7 +112,7 @@ std::exception_ptr CommandStream::Reason() const {
 }
 
 VkCommandBuffer CommandStream::Demote(const char* command, VkStructureType chained) {
-    if (materialized != VK_NULL_HANDLE) return materialized;
+    if (const auto target = RecordingTarget(); target != VK_NULL_HANDLE) return target;
     if (OnReplayThread()) refuseReplayThreadAppend();
     try {
         if (Sealed()) throw std::logic_error("AGC graphics: a sealed stream was demoted to a command buffer");

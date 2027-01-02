@@ -649,7 +649,7 @@ template<CommandId Id, typename... A>
 void toStream(VkCommandBuffer commands, A... arguments) {
     if constexpr (Id == CommandId::CmdExecuteCommands) refuseStreamSecondaries(arguments...);
     auto& stream = CommandStream::From(commands);
-    if (const auto target = stream.Materialized(); target != VK_NULL_HANDLE) {
+    if (const auto target = stream.RecordingTarget(); target != VK_NULL_HANDLE) {
         (stream.Functions().*Command<Id>::member)(target, arguments...);
         return;
     }

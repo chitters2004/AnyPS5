@@ -96,6 +96,7 @@ public:
 
     const CommandFunctions& Functions() const noexcept { return functions; }
     VkCommandBuffer Materialized() const noexcept { return materialized; }
+    VkCommandBuffer RecordingTarget();
     const Demotion& DemotedBy() const noexcept { return demotion; }
     VkCommandBuffer Demote(const char* command, VkStructureType chained = VK_STRUCTURE_TYPE_MAX_ENUM);
     void Poison(std::exception_ptr reason) noexcept;
@@ -135,6 +136,7 @@ private:
         std::size_t capacity;
         std::size_t used = 0;
     };
+    void requireRecording() const;
     std::byte* reserve(Run run, std::size_t payloadBytes);
     std::unique_ptr<std::byte[]> pastCap(std::size_t payloadBytes);
     void runPastCap(Run run, const std::byte* payload);
