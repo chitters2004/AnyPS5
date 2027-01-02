@@ -3024,6 +3024,41 @@ void sealedBatchTests(const Device& device) {
         Require(recorder.Idle() && !recorder.HasCompletions() && memory[0] == 1, "the completion label appended behind a sealed batch did not land");
     }
     {
+        alignas(64) static std::array<std::uint32_t, 48> memory;
+        const auto written = reinterpret_cast<std::uint64_t>(memory.data());
+        const auto read = written + 64;
+        const auto later = written + 128;
+        Recorder recorder(failing, true, true, context.queueFamily);
+        recorder.Activate();
+        const auto before = recorder.Submissions();
+        recordBarrierThrough(failing, recorder.Commands());
+        recorder.NotePendingWrite(written, 64);
+        recorder.NotePendingRead(read, 64, Recorder::ReadKind::CopySource);
+        const auto first = recorder.Seal();
+        recordBarrierThrough(failing, recorder.Commands());
+        recorder.NotePendingWrite(later, 64);
+        const auto second = recorder.Seal();
+        const auto pending = [&](std::uint64_t address, std::uint64_t serial, const std::string& which) {
+            Require(recorder.PendingWriteOverlaps(address, 4) && !recorder.PendingWriteSettled(address, 4), "the " + which + " sealed batch's write was not pending");
+            Require(recorder.PendingWriterSerial(address, 4) == serial, "the " + which + " sealed batch's write was not attributed to its serial");
+            Require(recorder.PendingWritesOver(address, 4).size() == 1 && recorder.NewestWriteNote(address, 4) != 0, "the " + which + " sealed batch's write note was not found");
+            const auto described = recorder.DescribePendingWrite(address, 4, false);
+            Require(described.has_value() && described->serial == serial && !described->signaled, "the " + which + " sealed batch's write was not described");
+        };
+        pending(written, first, "first");
+        pending(later, second, "second");
+        if (Recorder::ReadTracking()) {
+            const auto described = recorder.DescribePendingRead(read, 4);
+            Require(recorder.PendingReadOverlaps(read, 4, true) && described.has_value() && described->serial == first && !described->signaled, "the first sealed batch's read was not pending");
+        }
+        recorder.SyncThrough(written, 4);
+        Require(recorder.Submissions() == first && recorder.SealedBatches() == 1 && !recorder.PendingWriteOverlaps(written, 4), "a sync through a sealed batch's write did not queue and finish that batch alone");
+        pending(later, second, "second");
+        recorder.FinishUpTo(second);
+        Require(recorder.Submissions() == second && recorder.SealedBatches() == 0 && !recorder.PendingWriteOverlaps(later, 4), "finishing up to a sealed batch's serial did not queue and finish it");
+        Require(recorder.Idle() && recorder.Submissions() == before + 2, "the recorder was not idle after both sealed batches finished");
+    }
+    {
         Recorder recorder(failing, true, true, context.queueFamily);
         const auto before = recorder.Submissions();
         recordBarrierThrough(failing, recorder.Commands());

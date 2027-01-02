@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <array>
 #include <exception>
+#include <algorithm>
 #include <deque>
 #include <mutex>
 #include <functional>
@@ -1348,6 +1349,14 @@ private:
     static std::optional<ReadKind> readOverlap(const Batch& batch, std::uint64_t address, std::uint64_t end, std::optional<ReadKind> only = std::nullopt);
     static std::vector<std::pair<std::uint64_t, std::uint64_t>> notedReads(const Batch& batch);
     bool signaled(const Batch& batch) const;
+    std::uint64_t unqueuedSerial(const Batch& batch) const;
+    void queueSealedThrough(std::uint64_t serial);
+    std::uint64_t newestQueuedWriter(std::uint64_t address, std::uint64_t end);
+    template <typename Visit>
+    bool anyUnqueued(Visit&& visit) const {
+        if (open != nullptr && visit(*open)) return true;
+        return std::any_of(sealedBatches.rbegin(), sealedBatches.rend(), [&](const auto& batch) { return visit(*batch); });
+    }
     // Rebuilds the lock-free snapshot of pending writes from open, inFlight and finishing.
     void publishPendingWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> additions = {}) const;
     std::shared_ptr<const WriteRanges> unqueuedWrites() const;

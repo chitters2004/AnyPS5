@@ -5803,6 +5803,7 @@ void Recorder::publishPendingWrites(std::span<const std::pair<std::uint64_t, std
             merged->insert(merged->end(), additions.begin(), additions.end());
         } else {
             if (open != nullptr) merged->insert(merged->end(), open->writes.begin(), open->writes.end());
+            for (const auto& batch : sealedBatches) merged->insert(merged->end(), batch->writes.begin(), batch->writes.end());
             for (const auto& batch : inFlight) merged->insert(merged->end(), batch->writes.begin(), batch->writes.end());
             for (const auto* batch = finishing; batch != nullptr; batch = batch->nextFinishing) merged->insert(merged->end(), batch->writes.begin(), batch->writes.end());
             publishSettleState();
@@ -5975,7 +5976,7 @@ bool Recorder::PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) co
     if (bytes == 0) return false;
     if (published != nullptr && !SnapshotOverlaps(published.get(), address, bytes)) return false;
     const auto end = address + bytes;
-    if (open != nullptr && overlaps(*open, address, end)) return true;
+    if (anyUnqueued([&](const Batch& batch) { return overlaps(batch, address, end); })) return true;
     for (const auto& batch : inFlight) {
         if (overlaps(*batch, address, end)) return true;
     }
@@ -5992,7 +5993,7 @@ bool Recorder::PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) co
         }
         return false;
     };
-    if (open != nullptr && stores(*open)) return true;
+    if (anyUnqueued(stores)) return true;
     return std::any_of(inFlight.begin(), inFlight.end(), [&](const auto& batch) { return stores(*batch); });
 }
 
@@ -6008,7 +6009,8 @@ std::uint64_t Recorder::PendingWriterSerial(std::uint64_t address, std::size_t b
     if (bytes == 0) return 0;
     const auto end = address + bytes;
     const auto writes = [&](const Batch& batch) { return overlaps(batch, address, end) || readOverlap(batch, address, end, ReadKind::AddressBased).has_value(); };
-    if (open != nullptr && writes(*open)) return OpenSerial();
+    std::uint64_t unqueued = 0;
+    if (anyUnqueued([&](const Batch& batch) { return writes(batch) && (unqueued = unqueuedSerial(batch)) != 0; })) return unqueued;
     for (auto it = inFlight.rbegin(); it != inFlight.rend(); ++it) {
         if (writes(**it)) return (*it)->serial;
     }
@@ -6028,7 +6030,8 @@ std::uint64_t Recorder::PendingWriterSerial(std::uint64_t address, std::size_t b
         }
         return readOverlap(batch, address, end, ReadKind::AddressBased).has_value();
     };
-    if (open != nullptr && writes(*open)) return OpenSerial();
+    std::uint64_t unqueued = 0;
+    if (anyUnqueued([&](const Batch& batch) { return writes(batch) && (unqueued = unqueuedSerial(batch)) != 0; })) return unqueued;
     for (auto it = inFlight.rbegin(); it != inFlight.rend(); ++it) {
         if (writes(**it)) return (*it)->serial;
     }
@@ -6039,11 +6042,16 @@ std::uint64_t Recorder::PendingLeaseSerial(std::uint64_t address, std::size_t by
     if (bytes == 0) return 0;
     const auto end = address + bytes;
     const auto leases = [&](const Batch& batch) { return readOverlap(batch, address, end, ReadKind::AddressBased).has_value(); };
-    if (open != nullptr && leases(*open)) return OpenSerial();
+    std::uint64_t unqueued = 0;
+    if (anyUnqueued([&](const Batch& batch) { return leases(batch) && (unqueued = unqueuedSerial(batch)) != 0; })) return unqueued;
     for (auto it = inFlight.rbegin(); it != inFlight.rend(); ++it) {
         if (leases(**it)) return (*it)->serial;
     }
     return 0;
+}
+
+std::uint64_t Recorder::unqueuedSerial(const Batch& batch) const {
+    return &batch == open.get() ? OpenSerial() : batch.sealedSerial;
 }
 
 bool Recorder::signaled(const Batch& batch) const {
@@ -6084,7 +6092,7 @@ bool Recorder::gpuDone(const Batch& batch) const {
 bool Recorder::PendingWriteSettled(std::uint64_t address, std::size_t bytes) const {
     if (bytes == 0) return true;
     const auto end = address + bytes;
-    if (open != nullptr && overlaps(*open, address, end)) return false;
+    if (anyUnqueued([&](const Batch& batch) { return overlaps(batch, address, end); })) return false;
     for (const auto& batch : inFlight) {
         if (overlaps(*batch, address, end) && !signaled(*batch)) return false;
     }
@@ -6108,6 +6116,7 @@ std::vector<std::uint64_t> Recorder::StampedNotesSince(std::uint64_t note) const
         }
     };
     for (const auto& batch : inFlight) collect(*batch);
+    for (const auto& batch : sealedBatches) collect(*batch);
     if (open != nullptr) collect(*open);
     return notes;
 }
@@ -6137,6 +6146,7 @@ std::uint64_t Recorder::newestNote(std::uint64_t address, std::size_t bytes, boo
         }
     };
     if (open != nullptr) scan(*open);
+    for (auto batch = sealedBatches.rbegin(); batch != sealedBatches.rend(); ++batch) scan(**batch);
     for (const auto& batch : inFlight) scan(*batch);
     return newest;
 }
@@ -6154,6 +6164,7 @@ std::vector<Recorder::PendingWrite> Recorder::PendingWritesOver(std::uint64_t ad
         for (auto index = before; index < found.size(); ++index) found[index].finished = true;
     };
     if (open != nullptr) scan(*open);
+    for (auto batch = sealedBatches.rbegin(); batch != sealedBatches.rend(); ++batch) scan(**batch);
     for (const auto& batch : inFlight) scan(*batch);
     return found;
 }
@@ -6161,6 +6172,7 @@ std::vector<Recorder::PendingWrite> Recorder::PendingWritesOver(std::uint64_t ad
 void Recorder::PendingWriteRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const {
     ranges.clear();
     if (open != nullptr) ranges.insert(ranges.end(), open->writes.begin(), open->writes.end());
+    for (const auto& batch : sealedBatches) ranges.insert(ranges.end(), batch->writes.begin(), batch->writes.end());
     for (const auto& batch : inFlight) ranges.insert(ranges.end(), batch->writes.begin(), batch->writes.end());
 }
 
@@ -6256,12 +6268,11 @@ bool Recorder::PendingReadOverlaps(std::uint64_t address, std::size_t bytes, boo
     if (bytes == 0) return false;
     readQueries.Add(1);
     const auto end = address + bytes;
-    if (open != nullptr) {
-        if (const auto kind = readOverlap(*open, address, end)) {
-            readHits[static_cast<std::size_t>(*kind)].Add(1);
-            return true;
-        }
-    }
+    if (anyUnqueued([&](const Batch& batch) {
+            const auto kind = readOverlap(batch, address, end);
+            if (kind.has_value()) readHits[static_cast<std::size_t>(*kind)].Add(1);
+            return kind.has_value();
+        })) return true;
     // Newest first: the batch most likely still running decides without a status query per batch.
     for (auto it = inFlight.rbegin(); it != inFlight.rend(); ++it) {
         const auto kind = readOverlap(**it, address, end);
@@ -6285,9 +6296,8 @@ Recorder::GuestTouch Recorder::UnfinishedGuestTouch() const {
         return GuestTouch::None;
     };
     if (finishing != nullptr) return GuestTouch::Completions;
-    if (open != nullptr) {
-        if (const auto found = touch(*open); found != GuestTouch::None) return found;
-    }
+    auto unqueued = GuestTouch::None;
+    if (anyUnqueued([&](const Batch& batch) { return (unqueued = touch(batch)) != GuestTouch::None; })) return unqueued;
     for (const auto& batch : inFlight) {
         const auto found = touch(*batch);
         if (found == GuestTouch::None || (found != GuestTouch::Completions && signaled(*batch))) continue;
@@ -6302,6 +6312,9 @@ std::optional<Recorder::PendingReadInfo> Recorder::DescribePendingRead(std::uint
     const auto end = address + bytes;
     if (open != nullptr) {
         if (const auto kind = readOverlap(*open, address, end)) return PendingReadInfo{sealedThrough + 1, open->queue, *kind, true, false};
+    }
+    for (auto batch = sealedBatches.rbegin(); batch != sealedBatches.rend(); ++batch) {
+        if (const auto kind = readOverlap(**batch, address, end)) return PendingReadInfo{(*batch)->sealedSerial, (*batch)->queue, *kind, true, false};
     }
     for (auto it = inFlight.rbegin(); it != inFlight.rend(); ++it) {
         if (const auto kind = readOverlap(**it, address, end)) return PendingReadInfo{(*it)->serial, (*it)->queue, *kind, false, signaled(**it)};
@@ -6333,7 +6346,7 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
         }
         return false;
     };
-    const auto classify = [&](const Batch& batch, auto olderBegin, PendingWriteInfo info) {
+    const auto classify = [&](const Batch& batch, auto olderSealed, auto olderBegin, PendingWriteInfo info) {
         if (!classifyReach) return info;
         std::optional<std::size_t> firstReach;
         for (std::size_t i = 0; i < batch.writes.size(); ++i) {
@@ -6342,6 +6355,9 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
             if (!firstReach.has_value()) firstReach = i;
         }
         if (!firstReach.has_value()) return info;
+        for (auto older = olderSealed; older != sealedBatches.rend(); ++older) {
+            if (hasStore(**older)) return info;
+        }
         for (auto older = olderBegin; older != inFlight.rend(); ++older) {
             if (hasStore(**older)) return info;
         }
@@ -6353,9 +6369,17 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
     // With SyncThrough disabled every hit is a full Sync: the open batch (if any) is submitted and
     // everything in flight finishes, whichever batch noted the range.
     const bool syncAll = !SyncThroughEnabled();
-    const auto allBatches = inFlight.size() + (open != nullptr ? 1 : 0);
+    const auto allBatches = inFlight.size() + sealedBatches.size() + (open != nullptr ? 1 : 0);
     if (open != nullptr) {
-        if (const auto* range = firstOverlap(*open)) return classify(*open, inFlight.rbegin(), PendingWriteInfo{sealedThrough + 1, true, false, range->first, range->second, inFlight.size() + 1});
+        if (const auto* range = firstOverlap(*open)) return classify(*open, sealedBatches.rbegin(), inFlight.rbegin(), PendingWriteInfo{sealedThrough + 1, true, false, range->first, range->second, allBatches});
+    }
+    const bool forcesSubmit = open != nullptr || !sealedBatches.empty();
+    const auto newest = open != nullptr ? sealedThrough + 1 : sealedThrough;
+    std::size_t through = inFlight.size() + sealedBatches.size();
+    for (auto it = sealedBatches.rbegin(); it != sealedBatches.rend(); ++it, --through) {
+        const auto* range = firstOverlap(**it);
+        if (range == nullptr) continue;
+        return classify(**it, std::next(it), inFlight.rbegin(), PendingWriteInfo{syncAll ? newest : (*it)->sealedSerial, true, false, range->first, range->second, syncAll ? allBatches : through});
     }
     std::size_t finished = inFlight.size();
     for (auto it = inFlight.rbegin(); it != inFlight.rend(); ++it, --finished) {
@@ -6363,8 +6387,8 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
         if (range == nullptr) continue;
         // In flight means submitted, so the fence is live; signaled = the GPU already ran it.
         const bool signaled = gpuDone(**it);
-        if (syncAll) return classify(**it, std::next(it), PendingWriteInfo{submissions + (open != nullptr ? 1 : 0), open != nullptr, signaled, range->first, range->second, allBatches});
-        return classify(**it, std::next(it), PendingWriteInfo{(*it)->serial, false, signaled, range->first, range->second, finished});
+        if (syncAll) return classify(**it, sealedBatches.rend(), std::next(it), PendingWriteInfo{forcesSubmit ? newest : submissions, forcesSubmit, signaled, range->first, range->second, allBatches});
+        return classify(**it, sealedBatches.rend(), std::next(it), PendingWriteInfo{(*it)->serial, false, signaled, range->first, range->second, finished});
     }
     return std::nullopt;
 }
@@ -6850,6 +6874,10 @@ void Recorder::unqueued(std::unique_ptr<Batch> batch, std::exception_ptr reason)
     discard(std::move(batch));
 }
 
+void Recorder::queueSealedThrough(std::uint64_t serial) {
+    while (!sealedBatches.empty() && sealedBatches.front()->sealedSerial <= serial) QueueSealed();
+}
+
 std::uint64_t Recorder::QueueSealed() {
     PerformanceTimer frameTiming("Recorder.QueueSealed");
     if (sealedBatches.empty()) return 0;
@@ -7204,6 +7232,7 @@ void Recorder::FinishUpTo(std::uint64_t serial) {
     // A drain: the wait already happened (unlocked), the fences are signaled, so the source-0 wait
     // recorded here is the bookkeeping only (a caller that did not wait first, WaitForLeases, shows
     // up in the site table by its own address).
+    queueSealedThrough(serial);
     ++syncCounts[0];
     announcedSource = 4;
     const void* site = std::exchange(announcedSite, nullptr);
@@ -7265,6 +7294,19 @@ void Recorder::ReleaseFinishedKeeps() {
     DestroyDeferred(TakeDeferred(), false);
 }
 
+std::uint64_t Recorder::newestQueuedWriter(std::uint64_t address, std::uint64_t end) {
+    for (auto it = sealedBatches.rbegin(); it != sealedBatches.rend(); ++it) {
+        if (!overlaps(**it, address, end)) continue;
+        const auto serial = (*it)->sealedSerial;
+        queueSealedThrough(serial);
+        return serial;
+    }
+    for (auto it = inFlight.rbegin(); it != inFlight.rend(); ++it) {
+        if (overlaps(**it, address, end)) return (*it)->serial;
+    }
+    return 0;
+}
+
 void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked) {
     if (bytes == 0) return;
     if (validationFailure != nullptr) DrainValidationFailure();
@@ -7305,19 +7347,13 @@ void Recorder::SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUn
         // The announced site (or this call's caller) names the sync, not this function.
         if (announcedSite == nullptr) announcedSite = __builtin_return_address(0);
         // The open batch's work has not run; without one the newest in flight is the target.
-        if (open != nullptr || (!inFlight.empty() && unsignaled(inFlight.back()->serial))) countHookWait();
+        if (newestUnqueued() != nullptr || (!inFlight.empty() && unsignaled(inFlight.back()->serial))) countHookWait();
         Sync();
         return;
     }
     const auto source = std::exchange(announcedSource, 4);
     const void* site = std::exchange(announcedSite, nullptr);
-    std::uint64_t targetSerial = 0;
-    for (auto it = inFlight.rbegin(); it != inFlight.rend(); ++it) {
-        if (overlaps(**it, address, end)) {
-            targetSerial = (*it)->serial;
-            break;
-        }
-    }
+    const auto targetSerial = newestQueuedWriter(address, end);
     if (targetSerial == 0) return;
     if (unsignaled(targetSerial)) countHookWait();
     targetedSyncs.fetch_add(1, std::memory_order_relaxed);
@@ -7415,12 +7451,7 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
         Submit();
         targetSerial = submissions;
     } else {
-        for (auto it = inFlight.rbegin(); it != inFlight.rend(); ++it) {
-            if (overlaps(**it, address, end)) {
-                targetSerial = (*it)->serial;
-                break;
-            }
-        }
+        targetSerial = newestQueuedWriter(address, end);
     }
     announcedSource = 4;
     announcedSite = nullptr;
