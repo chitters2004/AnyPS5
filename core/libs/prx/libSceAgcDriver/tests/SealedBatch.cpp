@@ -553,11 +553,14 @@ void TwoThreadsChargeOneBudgetAtOnce() {
     std::array<std::size_t, 2> charged{};
     std::array<std::uint64_t, 2> otherAtStart{};
     std::atomic<int> ready{0};
+    std::atomic<int> started{0};
     const auto charge = [&](std::size_t which) {
         const auto other = 1 - which;
         ready.fetch_add(1);
         while (ready.load() != 2) std::this_thread::yield();
         otherAtStart[which] = done[other].load();
+        started.fetch_add(1);
+        while (started.load() != 2) std::this_thread::yield();
         while (done[which].load() < MostStreams && (done[which].load() < Streams || done[other].load() < Streams)) {
             if (late.load() || std::chrono::steady_clock::now() > deadline) {
                 late.store(true);
