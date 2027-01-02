@@ -626,7 +626,8 @@ void TransfersAndQueriesInAWindowNeverWait() {
     const auto attached = Attached(device, table);
     auto& encoder = *attached;
     const auto commands = Handle<VkCommandBuffer>(0xa00);
-    CommandEncoder::SetDelayForTesting([] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); });
+    StalledReplay replay;
+    replay.StallNextPost();
     std::vector<std::string> expected;
     for (std::uint32_t round = 0; round < 4; ++round) {
         encoder.Open(commands, RecordingOf(commands));
@@ -636,8 +637,8 @@ void TransfersAndQueriesInAWindowNeverWait() {
         Require(encoder.Counts().waits == 0, "a transfer or query command in a window waited for the encoder");
         encoder.Close();
     }
+    Require(Recorded(commands) == 0, "a transfer or query command in a window reached the driver ahead of the held encoder");
     encoder.Quiesce();
-    CommandEncoder::SetDelayForTesting({});
     Compare({{commands, expected}}, "transfers and queries in a window");
 }
 
