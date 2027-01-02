@@ -13,7 +13,7 @@ AUDITED = {
     "Graphics/src/Recorder.cpp": (11, "the recorder's members, replaced by the encoder's table entries where it has them; every other use takes the batch through BatchCommands::Use::Quiesced, plus the two checkpoint markers written into live() and the timing stamp timingCommands returns with live() when its window does not encode"),
     "Execution/src/PresentationScaler.cpp": (4, "the presentation's own command buffers, which the encoder never records"),
     "Execution/src/PresentationPass.cpp": (1, "the presentation's own command buffers, which the encoder never records"),
-    "Execution/src/VulkanDevice.cpp": (3, "the presentation's own command buffers and their checkpoint markers"),
+    "Execution/src/VulkanDevice.cpp": (5, "the presentation's and the headset's own command buffers, which the encoder never records, and their checkpoint markers"),
     "Graphics/src/Texture.cpp": (4, "a lookup that settles the encoder, followed by straight-line calls with no encoding window in between"),
     "Graphics/src/DepthSurface.cpp": (3, "two settling lookups with straight-line calls, and the cached push-descriptor pointer of DepthToStoragePass::Record, which runs with no encoding window on its path"),
     "Graphics/src/Draw.cpp": (1, "a settling lookup followed by straight-line calls, with no encoding window in between"),
