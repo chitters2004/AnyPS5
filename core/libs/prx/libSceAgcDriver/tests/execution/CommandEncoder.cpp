@@ -1493,6 +1493,37 @@ void PackedRecordsSkipAFailedRecording() {
     Compare({{healthy, expected}}, "packed records in another recording after a failed replay");
 }
 
+PFN_vkCmdDraw unfailedDraw = nullptr;
+
+VKAPI_ATTR void VKAPI_CALL FailingDraw(VkCommandBuffer commands, std::uint32_t vertices, std::uint32_t instances, std::uint32_t firstVertex, std::uint32_t firstInstance) {
+    if (vertices == 99) throw std::runtime_error("injected replay failure");
+    unfailedDraw(commands, vertices, instances, firstVertex, firstInstance);
+}
+
+void FailureBetweenPackedRecordsDropsTheRest() {
+    Reset();
+    auto table = FakeTable();
+    unfailedDraw = std::exchange(table.cmdDraw, &FailingDraw);
+    const auto failing = Handle<VkCommandBuffer>(0x1700);
+    const auto healthy = Handle<VkCommandBuffer>(0x1780);
+    const auto attached = Attached(Handle<VkDevice>(0x54), table);
+    auto& encoder = *attached;
+    const VkBufferCopy copy{1, 2, 3};
+    std::vector<std::string> dropped;
+    std::vector<std::string> expected;
+    encoder.Open(failing, RecordingOf(failing));
+    table.cmdCopyBuffer(failing, Handle<VkBuffer>(1), Handle<VkBuffer>(2), 1, &copy);
+    table.cmdDraw(failing, 99, 1, 0, 0);
+    RecordEveryPacked(table, failing, 1, dropped);
+    encoder.Close();
+    encoder.Open(healthy, RecordingOf(healthy));
+    RecordEveryPacked(table, healthy, 2, expected);
+    encoder.Close();
+    encoder.Quiesce();
+    Require(Reports([&] { RecordingOf(failing).Finish(); }), "a replay that failed after a packed record was not reported");
+    Compare({{failing, {"copy 1 2 1>2:3"}}, {healthy, expected}}, "packed records around a failed one");
+}
+
 void QueriesKeepOrderWithTheirRecording() {
     Reset();
     auto table = FakeTable();
@@ -2142,6 +2173,7 @@ int main(int argc, char** argv) {
         DepthBiasCarriesItsRepresentation();
         LargeRecordsSpanChunks();
         TransfersAndQueriesInAWindowNeverWait();
+        FailureBetweenPackedRecordsDropsTheRest();
         PackedRecordsSkipAFailedRecording();
         QueriesKeepOrderWithTheirRecording();
         UnwindingSettlesQueuedRecording();
