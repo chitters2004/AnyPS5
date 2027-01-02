@@ -3185,9 +3185,11 @@ void deferredBatchTests(const Device& device) {
         Require(recorder.StreamOps() >= 2, "barriers recorded into a deferred batch did not reach its stream");
         Require(recorder.GraphicsState().FunctionsFor(commands, context) != nullptr && recorder.GraphicsState().FunctionsFor(commands, context)->CmdSetViewport == StreamedCommands().CmdSetViewport, "a deferred batch's draw state did not take the streamed command table");
         Require(recorder.GraphicsState().FunctionsFor(VK_NULL_HANDLE, context) == nullptr, "the batch's command table was given for another command buffer");
-        const auto streamedOps = recorder.StreamOps();
-        recorder.GraphicsState().SetViewport(context, VkViewport{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f});
-        Require(recorder.StreamOps() == streamedOps + 1, "a viewport set through a deferred batch's draw state did not reach its stream");
+        if (device.Graphics()) {
+            const auto streamedOps = recorder.StreamOps();
+            recorder.GraphicsState().SetViewport(context, VkViewport{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f});
+            Require(recorder.StreamOps() == streamedOps + 1, "a viewport set through a deferred batch's draw state did not reach its stream");
+        }
         recorder.Submit();
         recorder.Sync();
         const auto counts = recorder.StreamCounts();
@@ -3203,7 +3205,7 @@ void deferredBatchTests(const Device& device) {
         const auto* direct = recorder.GraphicsState().FunctionsFor(commands, context);
         Require(direct != nullptr && direct->CmdSetViewport != StreamedCommands().CmdSetViewport, "a direct batch's draw state did not take the driver's command table");
         Require(direct->CmdSetViewport != nullptr && !IsCommandThunk("vkCmdSetViewport", reinterpret_cast<PFN_vkVoidFunction>(direct->CmdSetViewport)), "a direct batch's draw state records through the thunk");
-        recorder.GraphicsState().SetViewport(context, VkViewport{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f});
+        if (device.Graphics()) recorder.GraphicsState().SetViewport(context, VkViewport{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f});
         recorder.Submit();
         recorder.Sync();
         Require(recorder.StreamCounts().direct == 1 && recorder.StreamCounts().replayed == 0, "a direct batch was replayed");
@@ -27832,6 +27834,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--streamed-segments-only") {
             if (!device.GetContext().bufferDeviceAddress) {
                 std::cout << "skipped, the device lacks buffer device addresses\n";
+                return 77;
+            }
+            if (!device.Graphics()) {
+                std::cout << "skipped, the queue has no graphics support for occlusion queries\n";
                 return 77;
             }
             if (!streamedSegmentTests(device)) {
