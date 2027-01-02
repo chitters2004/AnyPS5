@@ -3157,12 +3157,24 @@ void sealedBatchTests(const Device& device) {
     }
 }
 
+class ScopedDirectBatches {
+public:
+    explicit ScopedDirectBatches(bool direct) { RuntimeSwitches::Assign(RuntimeSwitch::DirectBatches, direct); }
+    ~ScopedDirectBatches() { RuntimeSwitches::Assign(RuntimeSwitch::DirectBatches, previous); }
+    ScopedDirectBatches(const ScopedDirectBatches&) = delete;
+    ScopedDirectBatches& operator=(const ScopedDirectBatches&) = delete;
+
+private:
+    bool previous = RuntimeSwitches::Set(RuntimeSwitch::DirectBatches);
+};
+
 void deferredBatchTests(const Device& device) {
     const char* recordInline = std::getenv("APS5_RECORD_INLINE");
     if (recordInline != nullptr && std::strcmp(recordInline, "0") != 0) {
         std::cout << "APS5_RECORD_INLINE: deferred batch tests not run\n";
         return;
     }
+    const ScopedDirectBatches deferred(false);
     const auto& context = device.GetContext();
     {
         Recorder recorder(context, false, true, context.queueFamily);
@@ -28205,9 +28217,9 @@ int main(int argc, char** argv) {
         const auto replayedBefore = recorder.StreamCounts().replayed;
         const bool drew = vertexTargetRangeTests(device, recorder, false);
         const char* recordInline = std::getenv("APS5_RECORD_INLINE");
-        const bool direct = recordInline != nullptr && std::strcmp(recordInline, "0") != 0;
+        const bool direct = (recordInline != nullptr && std::strcmp(recordInline, "0") != 0) || RuntimeSwitches::Set(RuntimeSwitch::DirectBatches);
         const auto counts = recorder.StreamCounts();
-        Require(direct ? counts.deferred == 0 : counts.deferred != 0, "the recorder suite's recorder did not follow APS5_RECORD_INLINE: " + recorder.StreamReport());
+        Require(direct ? counts.deferred == 0 : counts.deferred != 0, "the recorder suite's recorder did not follow APS5_RECORD_INLINE and APS5_DIRECT_BATCHES: " + recorder.StreamReport());
         Require(direct || !drew || counts.replayed > replayedBefore, "the vertex-range workload drew but replayed no deferred batch");
         std::cout << recorder.StreamReport();
         static_cast<void>(drawSnapshotBindingRefreshTests(device, recorder));
