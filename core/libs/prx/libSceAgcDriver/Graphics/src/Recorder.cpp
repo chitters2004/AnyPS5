@@ -4321,7 +4321,8 @@ void Recorder::copySegment(VkCommandBuffer commands, const SampleSegment& segmen
 }
 
 void Recorder::reserveSampleRestore(const Batch& batch) {
-    const auto needed = pendingSamples.size() + batch.foldedSamples.size() + 1;
+    auto needed = pendingSamples.size() + batch.foldedSamples.size() + 1;
+    for (const auto& sealedBatch : sealedBatches) needed += sealedBatch->foldedSamples.size();
     if (needed > pendingSamples.capacity()) pendingSamples.reserve(std::max(needed, 2 * pendingSamples.capacity()));
 }
 
