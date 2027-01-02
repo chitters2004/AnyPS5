@@ -632,16 +632,18 @@ std::byte* CommandEncoder::reserve(Run run, std::size_t bytes) {
             }
             awaitSpare();
         }
-        if (filling == nullptr) {
-            filling = new Chunk;
-            ++chunkCount;
-        }
         try {
+            if (filling == nullptr) {
+                filling = new Chunk;
+                ++chunkCount;
+            }
             if (filling->bytes.size() < std::max(ChunkBytes, need)) filling->bytes.resize(std::max(ChunkBytes, need));
         } catch (...) {
-            auto* chunk = std::exchange(filling, nullptr);
-            std::lock_guard lock(queueMutex);
-            chunk->next = std::exchange(spare, chunk);
+            recording->fail(std::current_exception());
+            if (auto* chunk = std::exchange(filling, nullptr); chunk != nullptr) {
+                std::lock_guard lock(queueMutex);
+                chunk->next = std::exchange(spare, chunk);
+            }
             throw;
         }
         filling->used = 0;
@@ -903,8 +905,7 @@ void CommandEncoder::run() {
             try {
                 execute(*chunk);
             } catch (...) {
-                recording.error = std::current_exception();
-                recording.failed.store(true, std::memory_order_release);
+                recording.fail(std::current_exception());
             }
         }
         {

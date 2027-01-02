@@ -1075,11 +1075,12 @@ void DirectCallsSkipAFailedRecording() {
     Compare({{healthy, {"update 49 0 7"}}}, "a direct call into another recording after a failed replay");
 }
 
-void AppendFailureKeepsTheWindow() {
+void AppendFailureRefusesTheRecording() {
     Reset();
     auto table = FakeTable();
     const auto device = Handle<VkDevice>(0x4f);
     const auto commands = Handle<VkCommandBuffer>(0x1300);
+    const auto healthy = Handle<VkCommandBuffer>(0x1380);
     const auto attached = Attached(device, table);
     auto& encoder = *attached;
     encoder.Open(commands, RecordingOf(commands));
@@ -1095,9 +1096,21 @@ void AppendFailureKeepsTheWindow() {
     AgcDriver::Tests::SetAllocationFailureCountdown(-1);
     table.cmdDraw(commands, 2, 1, 0, 0);
     encoder.Close();
+    encoder.Open(healthy, RecordingOf(healthy));
+    table.cmdDraw(healthy, 3, 1, 0, 0);
+    encoder.Close();
     encoder.Quiesce();
     Require(refused, "a record too large to allocate was appended");
-    Compare({{commands, {"draw 1 1 0 0", "draw 2 1 0 0"}}}, "a window after a record failed to allocate");
+    Require(RecordingOf(commands).Failed(), "a recording that lost a command it had no memory for was not marked failed, so it would be submitted without it");
+    bool carried = false;
+    try {
+        RecordingOf(commands).Finish();
+    } catch (const std::bad_alloc&) {
+        carried = true;
+    }
+    Require(carried, "finishing a recording that lost a command did not carry the allocation failure");
+    Require(Recorded(commands) <= 1, "the encoder kept recording into a recording that lost a command");
+    Require(Recorded(healthy) == 1 && !RecordingOf(healthy).Failed(), "a recording after one that lost a command was not recorded");
 }
 
 void FailedWorkerStartFreesItsPoolAndSlot() {
@@ -1878,7 +1891,7 @@ int main(int argc, char** argv) {
         FailedReplayStaysWithItsRecording();
         FinishCarriesAnUnreportedFailure();
         DirectCallsSkipAFailedRecording();
-        AppendFailureKeepsTheWindow();
+        AppendFailureRefusesTheRecording();
         DevicesPastTheSlotsRecordInline();
         FailedWorkerStartFreesItsPoolAndSlot();
         PostingNeverAllocates();

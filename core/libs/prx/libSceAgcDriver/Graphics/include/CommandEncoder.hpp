@@ -66,7 +66,13 @@ public:
         friend class CommandEncoder;
         [[noreturn]] void deliver();
         [[noreturn]] void refuse();
+        void fail(std::exception_ptr failure) noexcept {
+            if (failing.exchange(true, std::memory_order_relaxed)) return;
+            error = std::move(failure);
+            failed.store(true, std::memory_order_release);
+        }
         std::exception_ptr error;
+        std::atomic<bool> failing{false};
         std::atomic<bool> failed{false};
         bool reported = false;
     };
