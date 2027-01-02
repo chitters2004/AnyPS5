@@ -809,6 +809,7 @@ if(BUILD_TESTING)
         set_tests_properties(agc_pending_key_stores agc_shadowed_key_stores agc_sample_dumps agc_encoded_segments agc_snapshot_read_into_staging agc_uncounted_passes agc_graphics_state_recorder agc_graphics_state_recorder_unsuppressed agc_pass_contents agc_pass_close_reasons agc_draw_descriptors PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST agc_encoded_segments APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_QUIESCED_SEGMENTS=unset:")
     set_property(TEST agc_pass_close_reasons APPEND PROPERTY ENVIRONMENT_MODIFICATION
             "APS5_TRACE_FRAMES=unset:" "APS5_TRACE_SECONDS=unset:" "APS5_TRACE_TRIGGER_FILE=unset:" "APS5_TRACE_SUMMARY_EVERY=unset:" "APS5_TRACE_BENCH=unset:")
     set_property(TEST agc_snapshot_read_into_staging APPEND PROPERTY ENVIRONMENT_MODIFICATION
