@@ -3423,7 +3423,7 @@ void deferredBatchTests(const Device& device) {
         }
         Require(refused && countedSubmits.load() == submitted, "a batch reached vkQueueSubmit after a direct batch lost the device");
     }
-    {
+    if (device.TimelineSemaphores()) {
         Context failing = context;
         failing.deviceProc = replayFailingDeviceProc;
         RuntimeSwitches::Assign(RuntimeSwitch::DirectBatches, true);
@@ -3456,7 +3456,7 @@ void deferredBatchTests(const Device& device) {
         }
         Require(!waited.get(), "a wait on the serial of a refused submission failed after the next batch completed it");
     }
-    {
+    if (device.TimelineSemaphores()) {
         Context failing = context;
         failing.deviceProc = replayFailingDeviceProc;
         RuntimeSwitches::Assign(RuntimeSwitch::DirectBatches, true);
