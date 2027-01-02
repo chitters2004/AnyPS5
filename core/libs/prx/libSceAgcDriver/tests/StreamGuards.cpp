@@ -12,6 +12,11 @@ void StreamGuardedPayloads(CommandStream& stream) {
 #elif defined(APS5_GUARD_OWNING_ARRAY)
     const std::string names[1];
     stream.Emplace(nullptr, std::uint32_t{1}, std::span<const std::string>(names));
+#elif defined(APS5_GUARD_ALIGNED_PAYLOAD)
+    struct alignas(2 * CommandStream::RecordAlign) Payload {
+        std::uint32_t word = 0;
+    };
+    stream.Emplace(nullptr, Payload{});
 #elif defined(APS5_GUARD_POINTER_ARGUMENT)
     CommandStream::CheckPlain<VkCommandBuffer, std::uint32_t, const float*>();
 #else

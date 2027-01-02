@@ -72,6 +72,7 @@ public:
         static_assert((std::is_trivially_copyable_v<T> && ...), "AGC graphics: a streamed command's arrays are copied as bytes, so their elements must be trivially copyable; keep owners in batch storage");
         static_assert(std::is_trivially_destructible_v<Payload>, "AGC graphics: a streamed command's payload is never destroyed, so it must be trivially destructible; keep owners in batch storage");
         static_assert(std::is_nothrow_copy_constructible_v<Payload>, "AGC graphics: a streamed command's payload must be built without throwing");
+        static_assert(alignof(Payload) <= RecordAlign && ((alignof(T) <= RecordAlign) && ...), "AGC graphics: a streamed command's payload and arrays start at 16-byte boundaries, so they cannot need a larger alignment");
         const std::size_t bytes = Aligned(sizeof(Payload)) + (Aligned(sizeof(T) * arrays.size()) + ... + 0);
         EmplaceBytes(run, bytes, [&](std::byte* at) noexcept {
             new (at) Payload(payload);
