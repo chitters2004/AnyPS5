@@ -83,7 +83,7 @@ public:
 
     template<typename Fill>
     void EmplaceBytes(Run run, std::size_t payloadBytes, Fill&& fill) {
-        static_assert(std::is_nothrow_invocable_v<Fill, std::byte*>, "AGC graphics: a streamed command's bytes must be written without throwing");
+        static_assert(std::is_nothrow_invocable_v<Fill&, std::byte*>, "AGC graphics: a streamed command's bytes must be written without throwing");
         payloadBytes = Aligned(payloadBytes);
         if (auto* at = reserve(run, payloadBytes); at != nullptr) [[likely]] {
             fill(at);
