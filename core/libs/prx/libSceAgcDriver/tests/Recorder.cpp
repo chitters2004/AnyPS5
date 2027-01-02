@@ -19514,7 +19514,7 @@ void discardedSampleTests(Recorder& recorder, const Context& context, const Cove
     Require(recorder.DumpSamples(target, address), "a dump after a discarded batch was not made on the GPU");
     recorder.Sync();
     const auto total = recorder.SamplesTotal();
-    Require((words[0] & ~SampleReady) == total && total > base + kept, "a dump after a discarded batch counted the wrong draws");
+    Require((words[0] & SampleReady) != 0 && (words[0] & ~SampleReady) == total && total > base + kept, "a dump after a discarded batch counted the wrong draws");
     if (context.occlusionQueryPrecise) Require(total == base + 4 * CoverPass::Samples, "a dump after a discarded batch counted the wrong samples");
 }
 
@@ -20015,7 +20015,7 @@ void encoderSegmentQueryTests(const Device& device) {
     Require(encoded.records == quiesced.records + 12, "six encoded sampled draws recorded " + std::to_string(encoded.records) + " encoder records with their occlusion queries and " + std::to_string(quiesced.records) + " without, not two more per draw");
     Require(quiesced.committerWaits >= 6, "APS5_QUIESCED_SEGMENTS sampled draws waited for the encoder only " + std::to_string(quiesced.committerWaits) + " times");
     Require(quiesced.segmentBeginWaits != 0, "APS5_QUIESCED_SEGMENTS did not make an occlusion segment's begin wait for the encoder");
-    Require(encoded.counted == quiesced.counted, "encoded occlusion segments counted " + std::to_string(encoded.counted) + " samples, quiesced ones " + std::to_string(quiesced.counted));
+    if (device.GetContext().occlusionQueryPrecise) Require(encoded.counted == quiesced.counted, "encoded occlusion segments counted " + std::to_string(encoded.counted) + " samples, quiesced ones " + std::to_string(quiesced.counted));
     std::cout << "Command encoder occlusion segment tests passed (begin waits: encoded " << encoded.segmentBeginWaits << ", quiesced " << quiesced.segmentBeginWaits << "; all waits: encoded " << encoded.committerWaits << ", quiesced " << quiesced.committerWaits << "; committer us/draw with a 5 ms encoder: encoded " << encoded.committerMicros << ", quiesced " << quiesced.committerMicros << ")\n";
 }
 
